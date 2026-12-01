@@ -654,14 +654,11 @@ def main():
         help="Model IDs to skip when discovering",
     )
     parser.add_argument(
-        "--host",
+        "--base-url",
         help=(
-            "Local endpoint host or host:port (default port 4000); "
-            "mutually exclusive with --base-url"
+            "Local endpoint host, host:port, or full URL; defaults to port 4000 "
+            "and adds /v1 when needed"
         ),
-    )
-    parser.add_argument(
-        "--base-url", help="Full local OpenAI-compatible base URL, e.g. http://host:8000/v1"
     )
     parser.add_argument(
         "--temperature", "-t", nargs="+", type=float, metavar="T",
@@ -705,8 +702,6 @@ def main():
     )
     args = parser.parse_args()
 
-    if args.host and args.base_url:
-        parser.error("--host and --base-url are mutually exclusive")
     if args.exclude and not args.discover:
         parser.error("--exclude requires --discover")
     if args.concurrency is not None and args.concurrency < 1:
@@ -722,8 +717,7 @@ def main():
         parser.error("Temperature must be between 0 and 2")
 
     try:
-        address = args.host or args.base_url
-        endpoint = normalize_base_url(address) if address else None
+        endpoint = normalize_base_url(args.base_url) if args.base_url else None
         if args.config:
             if args.list_models and args.list_models != "__config__":
                 parser.error("--list-models REGISTRY cannot be combined with --config")

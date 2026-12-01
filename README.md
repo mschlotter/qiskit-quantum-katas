@@ -132,9 +132,8 @@ uv run qk-benchmark --config models.my-server.json --model my-model
 ```
 
 The URL can instead be set per model with `base_url`.
-`--host HOST` is a shortcut for a host using port 4000.
-`--base-url URL` accepts a complete URL.
-`--host` and `--base-url` cannot be used together.
+Use `--base-url` to override it for a run; pass a host, `host:port`, or full URL.
+When no port is given, port 4000 is used; `/v1` is added if needed.
 The endpoint is selected in this order: CLI option, model `base_url`, `LOCAL_BASE_URL`, then `http://localhost:4000/v1`.
 
 ### Select models
@@ -328,7 +327,7 @@ Other switches:
 | `--all` | Run all models from the selected registry |
 | `--discover` | Add/select models advertised by the local endpoint |
 | `--exclude MODEL...` | Omit discovered model IDs; requires `--discover` |
-| `--host HOST[:PORT]` / `--base-url URL` | Override the local endpoint |
+| `--base-url HOST[:PORT]` | Override the local endpoint |
 | `--categories NAME...` / `--task-ids ID...` | Filter the tasks to run |
 | `--dataset FILE` | Use a different task dataset |
 | `--dry-run` | Preview the run without sending completion requests |

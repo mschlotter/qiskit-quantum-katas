@@ -235,7 +235,7 @@ def test_spark_wire_requests_grading_and_model_boundaries(
         "qk-benchmark", "--config", str(ROOT / "models.spark.json"), "--model", *models,
         "--task-ids", task["task_id"], "--dataset", str(ROOT / "dataset/qiskit_quantumkatas.jsonl"),
         "--temperature", "0.15", "0.85", "--instructions", str(instructions), "--num-runs", "2",
-        "--concurrency", "2", "--host", "192.0.2.1:4100", "--load-timeout", "901",
+        "--concurrency", "2", "--base-url", "192.0.2.1:4100", "--load-timeout", "901",
         "--timeout", "620", "--output", str(output), "--quiet",
     ])
     runner.main()
@@ -279,7 +279,7 @@ def _concurrency_run(monkeypatch, tmp_path, registry_entry, extra_args, handle):
     monkeypatch.setattr(sys, "argv", [
         "qk-benchmark", "-c", str(registry), "-m", "m", "--dataset", str(dataset),
         "--task-ids", *(task["task_id"] for task in tasks), "-o", str(tmp_path / "out"),
-        "--quiet", "--host", "192.0.2.1", *extra_args,
+        "--quiet", "--base-url", "192.0.2.1", *extra_args,
     ])
     runner.main()
     return tasks

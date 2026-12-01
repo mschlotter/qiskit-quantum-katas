@@ -11,6 +11,12 @@
     "max_tokens": 4096,
     "temperature": 0.0
   },
+  "claude-sonnet-4.6": {
+    "provider": "anthropic",
+    "model_id": "claude-sonnet-4-6",
+    "max_tokens": 4096,
+    "temperature": 0.0
+  },
   "claude-haiku": {
     "provider": "anthropic",
     "model_id": "claude-haiku-4-20250514",

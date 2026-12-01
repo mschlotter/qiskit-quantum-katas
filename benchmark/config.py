@@ -1,12 +1,11 @@
 """Configuration management for quantum katas benchmark."""
 
-from dataclasses import dataclass, field, asdict
-from enum import Enum
-from pathlib import Path
-from typing import Optional, Union
 import json
 import os
-
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Optional
 
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 
@@ -17,8 +16,7 @@ class ProviderType(Enum):
     ANTHROPIC = "anthropic"
     OPENAI = "openai"
     GOOGLE = "google"
-    LITELLM = "litellm"
-    VLLM = "vllm"
+    LOCAL = "local"
     QISKIT_ASSISTANT = "qiskit_assistant"
 
 
@@ -57,8 +55,7 @@ class ModelConfig:
                 ProviderType.ANTHROPIC: "ANTHROPIC_API_KEY",
                 ProviderType.OPENAI: "OPENAI_API_KEY",
                 ProviderType.GOOGLE: "GOOGLE_API_KEY",
-                ProviderType.LITELLM: "LITELLM_API_KEY",
-                ProviderType.VLLM: "VLLM_API_KEY",
+                ProviderType.LOCAL: "LOCAL_API_KEY",
                 ProviderType.QISKIT_ASSISTANT: "QISKIT_ASSISTANT_TOKEN",
             }
             env_var = env_var_map.get(self.provider)
@@ -176,76 +173,20 @@ class BenchmarkConfig:
             self.output_dir = Path(self.output_dir)
 
 
-# Predefined model configurations
-MODELS = {
-    # Anthropic models
-    "claude-opus": ModelConfig(
-        provider=ProviderType.ANTHROPIC,
-        model_id="claude-opus-4-20250514",
-    ),
-    "claude-sonnet": ModelConfig(
-        provider=ProviderType.ANTHROPIC,
-        model_id="claude-sonnet-4-20250514",
-    ),
-    "claude-haiku": ModelConfig(
-        provider=ProviderType.ANTHROPIC,
-        model_id="claude-haiku-4-20250514",
-    ),
-    # OpenAI models
-    "gpt-4o": ModelConfig(
-        provider=ProviderType.OPENAI,
-        model_id="gpt-4o",
-    ),
-    "gpt-4o-mini": ModelConfig(
-        provider=ProviderType.OPENAI,
-        model_id="gpt-4o-mini",
-    ),
-    "o1": ModelConfig(
-        provider=ProviderType.OPENAI,
-        model_id="o1",
-    ),
-    "o1-mini": ModelConfig(
-        provider=ProviderType.OPENAI,
-        model_id="o1-mini",
-    ),
-    "o3-mini": ModelConfig(
-        provider=ProviderType.OPENAI,
-        model_id="o3-mini",
-    ),
-    # Google Gemini models
-    "gemini-2.5-pro": ModelConfig(
-        provider=ProviderType.GOOGLE,
-        model_id="gemini-2.5-pro",
-    ),
-    "gemini-2.5-flash": ModelConfig(
-        provider=ProviderType.GOOGLE,
-        model_id="gemini-2.5-flash",
-    ),
-    # Qiskit Code Assistant
-    "mistral-qiskit": ModelConfig(
-        provider=ProviderType.QISKIT_ASSISTANT,
-        model_id="mistral-small-3.2-24b-qiskit",
-        base_url="https://qiskit-code-assistant.quantum.ibm.com",
-    ),
-}
-
-
-def get_model_config(model_name: str) -> ModelConfig:
-    """Get a predefined model configuration by name."""
-    if model_name not in MODELS:
-        available = ", ".join(MODELS.keys())
-        raise ValueError(f"Unknown model '{model_name}'. Available: {available}")
-    return MODELS[model_name]
-
-
 def model_config_from_dict(data: dict) -> ModelConfig:
     """Create a ModelConfig from a dictionary."""
-    provider_str = data.get("provider", "").lower()
+    if not isinstance(data, dict) or not isinstance(data.get("model_id"), str):
+        raise ValueError("Expected a model entry with a nonempty string model_id")
+    if not data["model_id"]:
+        raise ValueError("Expected a model entry with a nonempty string model_id")
+    provider_str = data.get("provider")
+    if not isinstance(provider_str, str):
+        raise ValueError("Expected provider to be a string")
     try:
         provider = ProviderType(provider_str)
     except ValueError:
         valid = [p.value for p in ProviderType]
-        raise ValueError(f"Unknown provider '{provider_str}'. Valid: {valid}")
+        raise ValueError(f"Unknown provider '{provider_str}'. Valid: {valid}") from None
 
     return ModelConfig(
         provider=provider,
@@ -261,73 +202,54 @@ def model_config_from_dict(data: dict) -> ModelConfig:
     )
 
 
-def load_models_from_json(path: Union[str, Path]) -> dict[str, ModelConfig]:
-    """Load model configurations from a JSON file.
+def load_models_from_json(path: str | Path) -> dict[str, ModelConfig]:
+    """Load model configurations from one registry file."""
+    path = Path(path)
+    with path.open(encoding="utf-8") as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected an object mapping model names to configurations")
+    try:
+        return {name: model_config_from_dict(entry) for name, entry in data.items()}
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
 
-    JSON format:
-    {
-      "model-name": {
-        "provider": "anthropic|openai|google|litellm|vllm|qiskit_assistant",
-        "model_id": "model-id-string",
-        "base_url": "optional-base-url",
-        "max_tokens": 4096,
-        "temperature": 0.0,
-        "reasoning_effort": "none|minimal|low|medium|high|xhigh (optional)",
-        "timeout": 600,
-        "extra_body": {"optional": "extra request-body fields"}
-      }
+
+def resolve_models(
+    names: list[str], registries: dict[str, dict[str, ModelConfig]],
+) -> dict[str, ModelConfig]:
+    """Resolve registry keys or model IDs and reject ambiguous matches."""
+    selected = {}
+    for name in names:
+        matches = [
+            (source, key, config)
+            for source, entries in registries.items()
+            for key, config in entries.items()
+            if key == name or config.model_id == name
+        ]
+        if not matches:
+            sources = ", ".join(registries) or "models.*.json in the current directory"
+            raise ValueError(
+                f"Unknown model '{name}' in {sources}. Use --config FILE or --discover."
+            )
+        if len(matches) > 1:
+            choices = "; ".join(
+                f"--config {source} --model {key}" for source, key, _ in matches
+            )
+            raise ValueError(f"Ambiguous model '{name}'. Specify a configuration: {choices}")
+        selected[name] = matches[0][2]
+    return selected
+
+
+def find_models(names: list[str]) -> dict[str, ModelConfig]:
+    """Find model keys or IDs across registry files in the current directory."""
+    registries = {
+        str(path): load_models_from_json(path)
+        for path in sorted(Path(".").glob("models.*.json"))
     }
-
-    API keys should be set via environment variables, not in the JSON file.
-    """
-    path = Path(path)
-    with open(path) as f:
-        data = json.load(f)
-
-    models = {}
-    for name, config_data in data.items():
-        models[name] = model_config_from_dict(config_data)
-
-    return models
+    return resolve_models(names, registries)
 
 
-def save_models_to_json(path: Union[str, Path], models: Optional[dict[str, ModelConfig]] = None):
-    """Save model configurations to a JSON file.
-
-    Useful for generating an initial config file from the built-in MODELS.
-    """
-    if models is None:
-        models = MODELS
-
-    path = Path(path)
-    data = {}
-    for name, config in models.items():
-        model_data = {
-            "provider": config.provider.value,
-            "model_id": config.model_id,
-            "base_url": config.base_url,
-            "max_tokens": config.max_tokens,
-            "temperature": config.temperature,
-        }
-        if config.headers:
-            model_data["headers"] = config.headers
-        if config.reasoning_effort:
-            model_data["reasoning_effort"] = config.reasoning_effort
-        if config.timeout:
-            model_data["timeout"] = config.timeout
-        if config.extra_body:
-            model_data["extra_body"] = config.extra_body
-        data[name] = model_data
-
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
-
-
-def load_config_file(path: Union[str, Path]) -> dict[str, ModelConfig]:
-    """Load models from config file and merge with built-in MODELS.
-
-    Models from the file override built-in models with the same name.
-    """
-    custom_models = load_models_from_json(path)
-    merged = {**MODELS, **custom_models}
-    return merged
+def get_model_config(model_name: str) -> ModelConfig:
+    """Resolve a model by its registry key or exact model ID."""
+    return find_models([model_name])[model_name]

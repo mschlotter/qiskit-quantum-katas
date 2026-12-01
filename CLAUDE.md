@@ -10,17 +10,16 @@ Benchmark harness that evaluates LLMs on 350 Qiskit-translated Quantum Katas tas
 
 - [benchmark/](benchmark/) — harness package (installed as `benchmark`)
   - [config.py](benchmark/config.py) — `ModelConfig`, `ProviderType`, `PromptStrategy`, `SYSTEM_PROMPTS`, JSON model loading
-  - [models.py](benchmark/models.py) — provider clients (anthropic / openai / google / litellm / vllm / qiskit_assistant)
+  - [models.py](benchmark/models.py) — clients for direct cloud APIs and local OpenAI-compatible APIs
   - [runner.py](benchmark/runner.py) — `BenchmarkRunner`, ablation orchestration, `qk-benchmark` CLI (`main()`)
   - [variants.py](benchmark/variants.py) — per-model setting sweeps and instruction-file injection
-  - [endpoints.py](benchmark/endpoints.py) — LiteLLM URL normalization and model discovery
+  - [endpoints.py](benchmark/endpoints.py) — local endpoint URL normalization and model discovery
   - [evaluator.py](benchmark/evaluator.py) — code extraction + test execution with a timeout
   - [isolation.py](benchmark/isolation.py) — isolated grader: the candidate runs in its own process and never sees the test or decides the verdict. Don't move the candidate back into the test's process (see issue #6)
   - [reporter.py](benchmark/reporter.py) — `qk-compare` CLI, Wilson CIs, markdown reports
 - [dataset/qiskit_quantumkatas.jsonl](dataset/qiskit_quantumkatas.jsonl) — 350 tasks, one per line
-- [models.json](models.json) — model registry loaded automatically by the CLI
-- [results/](results/) — per-model result JSON and per-model checkpoint subdirs (`checkpoint_<vendor>/...`)
-- [paper/](paper/) — LaTeX sources and figures; not runtime
+- [models.spark.json](models.spark.json) and [models.cloud.json](models.cloud.json) — example model registries
+- [results/](results/) — result JSON and checkpoints, grouped by the selected output directory
 - [examples/run_benchmark.py](examples/run_benchmark.py) — Python API example
 
 ## Tooling
@@ -34,12 +33,13 @@ Benchmark harness that evaluates LLMs on 350 Qiskit-translated Quantum Katas tas
 
 ```bash
 uv sync                                              # install deps
-uv run qk-benchmark --list-models                    # list models from models.json
+uv run qk-benchmark --list-models spark              # list Spark models
+uv run qk-benchmark --list-models cloud              # list cloud examples
 uv run qk-benchmark --model claude-sonnet-4.6       # full 350-task run
 uv run qk-benchmark --model X --task-ids BasicGates/1.1  # single task (fast iteration)
 uv run qk-benchmark --model X --ablation --num-runs 3    # 7-config ablation x 3 runs
 uv run qk-benchmark --all                            # all configured models sequentially
-uv run qk-benchmark --config models.spark.json --all # local Spark models (strictly sequential)
+uv run qk-benchmark --config models.spark.json --all # local Spark models (sequential)
 uv run qk-benchmark --config models.spark.json --all --dry-run
 uv run qk-compare                                    # compare existing results/
 ```
@@ -56,21 +56,21 @@ Dataset validation: skill `/validate-dataset` (runs every canonical solution aga
 
 ## Harness conventions
 
-- **Provider selection** is keyed by `ProviderType` enum in [config.py](benchmark/config.py). Adding a provider means: enum entry + client in [models.py](benchmark/models.py) + env-var mapping in `ModelConfig.__post_init__`.
-- **OpenAI-compatible base URLs must end in `/v1`** (vLLM, LiteLLM, Azure-compatible endpoints).
-- Spark local-model runs use `models.spark.json`; the exclusive llama-swap groups require models to run one after another. `--concurrency` is only for variants of the current model. Avoid `--parallel`.
+- **Provider selection** is keyed by `ProviderType` enum in [config.py](benchmark/config.py). All local OpenAI-compatible servers use `local`; cloud APIs use their provider-specific clients.
+- **Local OpenAI-compatible servers** all use `provider: "local"`; their base URLs are normalized to `/v1`.
+- Spark local-model runs use `models.spark.json`; exclusive model groups require models to run one after another. `--concurrency` is only for variants of the current model. Avoid `--parallel` for local routes.
 - Optional OpenAI-compatible settings (`reasoning_effort`, `timeout`, `extra_body`) are sent only when configured. The `Provider.supported_settings` set is used to report settings ignored by a provider.
 - Prompt instructions from `--instructions` are appended to the system prompt. Result JSON records the active variant settings and the instruction file's SHA-256; variant suffixes distinguish result and checkpoint files.
 - **Custom `headers` in model config**: values are env-var *names*, resolved at request time (see README "Custom Headers").
 - **Aggregation** (`--aggregate`): `majority` (default, >50%), `any` (pass@k), `all` (strict).
-- **Temperatures** per model live in `models.json`; some reasoning models require `temperature=1.0` — don't silently normalize.
+- **Temperatures** per model live in its registry; some reasoning models require `temperature=1.0` — don't silently normalize.
 - **Parallel ablation**: each model runs its full 7-config ablation in its own worker process. Don't assume shared state.
 - **Results are append-safe via checkpoints** — `checkpoint_<model>.json` / `checkpoint_<vendor>/` enables resume. Delete to force rerun; otherwise completed tasks are skipped.
 - **Evaluator sandboxing** uses `multiprocessing` with captured stdout — don't replace with `exec()` in-process, you'll leak state between tasks.
 
 ## API keys / env
 
-Loaded from `.env` via `python-dotenv` at CLI startup. Variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `VLLM_API_KEY`, `LITELLM_API_KEY`, `QISKIT_ASSISTANT_TOKEN`. Never commit `.env` or API keys; never add them to `models.json`.
+Loaded from `.env` via `python-dotenv` at CLI startup. Variables: `LOCAL_API_KEY`, `LOCAL_BASE_URL`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `QISKIT_ASSISTANT_TOKEN`. Never commit `.env` or API keys; never add them to a registry.
 
 ## When editing
 

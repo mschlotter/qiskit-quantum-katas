@@ -1,17 +1,12 @@
-"""Helpers for OpenAI-compatible endpoints (LiteLLM proxy, vLLM)."""
+"""URL normalization and discovery for local OpenAI-compatible endpoints."""
 
 import os
 from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
 
-DEFAULT_LITELLM_PORT = 4000
-DEFAULT_LITELLM_BASE_URL = f"http://localhost:{DEFAULT_LITELLM_PORT}/v1"
+DEFAULT_LOCAL_PORT = 4000
 
-# LiteLLM aliases that are configured for other tools and are not benchmark targets.
-DEFAULT_DISCOVER_EXCLUDE = ("extract",)
-
-
-def normalize_base_url(value: str, default_port: int = DEFAULT_LITELLM_PORT) -> str:
+def normalize_base_url(value: str, default_port: int = DEFAULT_LOCAL_PORT) -> str:
     """Turn a host, host:port or URL into an OpenAI-compatible base URL ending in /v1.
 
     "10.100.8.1"                -> "http://10.100.8.1:4000/v1"
@@ -42,10 +37,9 @@ def normalize_base_url(value: str, default_port: int = DEFAULT_LITELLM_PORT) -> 
     return urlunsplit((parts.scheme, netloc, path, "", ""))
 
 
-def default_litellm_base_url() -> str:
-    """LITELLM_BASE_URL from the environment, else the local proxy."""
-    value = os.environ.get("LITELLM_BASE_URL")
-    return normalize_base_url(value) if value else DEFAULT_LITELLM_BASE_URL
+def local_base_url(value: Optional[str] = None) -> str:
+    """Use an explicit URL, LOCAL_BASE_URL or the local default, in that order."""
+    return normalize_base_url(value or os.environ.get("LOCAL_BASE_URL") or "localhost")
 
 
 def discover_models(base_url: str, api_key: Optional[str], timeout: float = 10.0) -> list[str]:
@@ -59,12 +53,12 @@ def discover_models(base_url: str, api_key: Optional[str], timeout: float = 10.0
         response.raise_for_status()
         payload = response.json()
     except requests.RequestException as e:
-        hint = " (check LITELLM_API_KEY)" if getattr(e.response, "status_code", None) == 401 else ""
+        hint = " (check LOCAL_API_KEY)" if getattr(e.response, "status_code", None) == 401 else ""
         raise RuntimeError(f"Model discovery failed for {url}: {e}{hint}") from e
     entries = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(entries, list) or not all(
         isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]
         for entry in entries
     ):
-        raise ValueError("Malformed LiteLLM model list: expected data containing model IDs")
+        raise ValueError("Malformed endpoint model list: expected data containing model IDs")
     return [entry["id"] for entry in entries]

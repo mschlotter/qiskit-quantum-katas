@@ -14,7 +14,6 @@ from typing import Optional
 from dotenv import load_dotenv
 
 from .config import (
-    MODELS,
     REASONING_EFFORTS,
     BenchmarkConfig,
     ModelConfig,
@@ -22,12 +21,13 @@ from .config import (
     PromptStrategy,
     ProviderType,
     RunConfig,
+    find_models,
     load_models_from_json,
+    resolve_models,
 )
 from .endpoints import (
-    DEFAULT_DISCOVER_EXCLUDE,
-    default_litellm_base_url,
     discover_models,
+    local_base_url,
     normalize_base_url,
 )
 from .evaluator import EvaluationResult, evaluate_solution
@@ -660,17 +660,14 @@ def run_ablation_study(
 
     if parallel:
         # Parallel execution across models
-        from multiprocessing import Manager
         import threading
+        from multiprocessing import Manager
 
         max_workers = args.parallel if args.parallel > 0 else len(models_to_run)
 
         manager = Manager()
         progress_queue = manager.Queue()
         stop_progress = threading.Event()
-
-        # Track progress per model
-        model_progress = {name: {"current": 0, "total": len(configs), "status": "waiting"} for name in models_to_run}
 
         def progress_monitor(queue):
             """Monitor progress queue and update display."""
@@ -856,7 +853,7 @@ def _run_variant(
         "reasoning_effort": model.reasoning_effort,
         "instructions_file": str(instruction.path) if instruction and instruction.path else None,
         "instructions_sha256": instruction.sha256 if instruction else None,
-        "base_url": model.base_url if model.provider == ProviderType.LITELLM else None,
+        "base_url": model.base_url if model.provider == ProviderType.LOCAL else None,
         "max_tokens": model.max_tokens,
         "timeout": model.timeout,
         "warmup_ms": warmup_ms,
@@ -871,7 +868,7 @@ def _run_variant(
     results = runner.run(
         debug=debug, run_settings=settings, verbose=False,
         model_name=name, progress_callback=progress if config.verbose else None,
-        stop_on_generation_error=model.provider == ProviderType.LITELLM,
+        stop_on_generation_error=model.provider == ProviderType.LOCAL,
     )
     stem = _safe_filename(name) + (f"__{_safe_filename(label)}" if label else "")
     output = config.output_dir / f"{stem}_{datetime.now():%Y%m%d_%H%M%S_%f}.json"
@@ -898,21 +895,28 @@ def main():
     parser.add_argument(
         "--debug", "-d", action="store_true", help="Show raw model responses for failures"
     )
-    parser.add_argument("--list-models", action="store_true", help="List available models and exit")
+    parser.add_argument(
+        "--list-models", nargs="?", const="__config__", metavar="spark|cloud",
+        help="List a named registry (or --config registry) and exit",
+    )
     parser.add_argument("--all", action="store_true", help="Run benchmark on all configured models")
     parser.add_argument(
-        "--discover", action="store_true", help="Discover LiteLLM models from GET /v1/models"
+        "--discover", action="store_true",
+        help="Add or select models advertised by a local OpenAI-compatible endpoint",
     )
     parser.add_argument(
         "--exclude", nargs="+", default=None, metavar="MODEL",
-        help="Model IDs to skip when discovering (default excludes extract)",
+        help="Model IDs to skip when discovering",
     )
     parser.add_argument(
         "--host",
-        help="LiteLLM host or host:port (default port 4000); mutually exclusive with --base-url",
+        help=(
+            "Local endpoint host or host:port (default port 4000); "
+            "mutually exclusive with --base-url"
+        ),
     )
     parser.add_argument(
-        "--base-url", help="Full OpenAI-compatible base URL, e.g. http://host:4000/v1"
+        "--base-url", help="Full local OpenAI-compatible base URL, e.g. http://host:8000/v1"
     )
     parser.add_argument(
         "--temperature", nargs="+", type=float, metavar="T",
@@ -929,7 +933,8 @@ def main():
     parser.add_argument("--max-tokens", type=int, help="Override the model's max output tokens")
     parser.add_argument("--timeout", type=float, help="Per-request timeout in seconds")
     parser.add_argument(
-        "--load-timeout", type=float, help="LiteLLM warm-up timeout (default: 900s)"
+        "--load-timeout", type=float,
+        help="Local model warm-up timeout (default: 900s)",
     )
     parser.add_argument(
         "--concurrency", type=int, default=1,
@@ -993,21 +998,31 @@ def main():
         address = args.host or args.base_url
         endpoint = normalize_base_url(address) if address else None
         if args.config:
+            if args.list_models and args.list_models != "__config__":
+                parser.error("--list-models REGISTRY cannot be combined with --config")
             models = load_models_from_json(args.config)
+        elif args.list_models is not None:
+            if args.list_models == "__config__":
+                parser.error("--list-models requires spark or cloud unless --config is supplied")
+            if args.list_models not in {"spark", "cloud"}:
+                parser.error("--list-models must be spark or cloud")
+            registry = f"models.{args.list_models}.json"
+            models = load_models_from_json(registry)
         elif args.discover:
-            models = {}  # never import hosted models or their credentials into a discovery run
-        elif address and Path("models.spark.json").is_file():
-            models = load_models_from_json("models.spark.json")
-        elif Path("models.json").exists():
-            models = load_models_from_json("models.json")
+            models = {}
+        elif args.model:
+            models = find_models(args.model)
         else:
-            models = dict(MODELS)
+            models = {}
         if args.discover:
-            if any(cfg.provider != ProviderType.LITELLM for cfg in models.values()):
-                parser.error("--discover requires a LiteLLM-only registry")
-            endpoint = endpoint or default_litellm_base_url()
-            discovered = discover_models(endpoint, os.environ.get("LITELLM_API_KEY"))
-            excluded = set(DEFAULT_DISCOVER_EXCLUDE).union(args.exclude or [])
+            if any(cfg.provider != ProviderType.LOCAL for cfg in models.values()):
+                parser.error("--discover requires a local-only registry")
+            configured_url = next(
+                (config.base_url for config in models.values() if config.base_url), None
+            )
+            endpoint = endpoint or local_base_url(configured_url)
+            discovered = discover_models(endpoint, os.environ.get("LOCAL_API_KEY"))
+            excluded = set(args.exclude or [])
             models = {
                 name: cfg for name, cfg in models.items()
                 if name not in excluded and cfg.model_id not in excluded
@@ -1015,14 +1030,11 @@ def main():
             existing = excluded.union(models, (cfg.model_id for cfg in models.values()))
             for model_id in discovered:
                 if model_id not in existing:
-                    models[model_id] = ModelConfig(
-                        ProviderType.LITELLM, model_id,
-                        temperature=0.6, reasoning_effort="medium", max_tokens=16384,
-                    )
+                    models[model_id] = ModelConfig(ProviderType.LOCAL, model_id)
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
 
-    if args.list_models:
+    if args.list_models is not None:
         print("Available models:")
         for name in sorted(models):
             cfg = models[name]
@@ -1032,14 +1044,18 @@ def main():
     if args.all and args.model:
         parser.error("Use either --model or --all, not both")
     if args.all:
+        if not (args.config or args.list_models or args.discover):
+            parser.error("--all requires --config FILE or --discover")
         models_to_run = list(models)
     elif args.model:
-        unknown = [name for name in args.model if name not in models]
-        if unknown:
-            parser.error(
-                f"Unknown model(s): {', '.join(unknown)}. Available: {', '.join(sorted(models))}"
-            )
-        models_to_run = list(dict.fromkeys(args.model))
+        try:
+            if args.config:
+                models = resolve_models(args.model, {args.config: models})
+            elif args.discover:
+                models = resolve_models(args.model, {"discovered endpoint": models})
+            models_to_run = list(dict.fromkeys(args.model))
+        except ValueError as error:
+            parser.error(str(error))
     else:
         parser.error("--model or --all is required")
 
@@ -1047,15 +1063,17 @@ def main():
         parser.error("No models selected after discovery and exclusions")
     selected = [models[name] for name in models_to_run]
     if (endpoint or args.load_timeout) and any(
-        c.provider != ProviderType.LITELLM for c in selected
+        c.provider != ProviderType.LOCAL for c in selected
     ):
-        parser.error("LiteLLM endpoint options require LiteLLM models (--config or --discover)")
+        parser.error(
+            "Local endpoint options require local-compatible models (--config or --discover)"
+        )
     try:
         for name in models_to_run:
             model = models[name]
             base_url = model.base_url
-            if model.provider == ProviderType.LITELLM:
-                base_url = normalize_base_url(endpoint or base_url or default_litellm_base_url())
+            if model.provider == ProviderType.LOCAL:
+                base_url = local_base_url(endpoint or base_url)
             models[name] = replace(
                 model, base_url=base_url,
                 timeout=args.timeout if args.timeout is not None else model.timeout,
@@ -1076,7 +1094,7 @@ def main():
 
     if args.ablation and (len(variants) != 1 or args.concurrency != 1):
         parser.error("--ablation cannot be combined with variant sweeps or --concurrency")
-    local = any(c.provider in {ProviderType.LITELLM, ProviderType.VLLM} for c in selected)
+    local = any(c.provider == ProviderType.LOCAL for c in selected)
     if args.parallel is not None and (
         local or args.parallel < 0 or args.temperature or args.reasoning_effort or instructions
         or args.concurrency != 1 or len(variants) > 1 or args.discover or args.dry_run
@@ -1131,7 +1149,7 @@ def main():
         jobs = [(variant, args.prompt_strategy, "") for variant in variants]
 
     if args.dry_run:
-        warmups = sum(c.provider == ProviderType.LITELLM for c in selected)
+        warmups = sum(c.provider == ProviderType.LOCAL for c in selected)
         print(f"Models (sequential): {', '.join(models_to_run)}")
         print(
             f"Variants per model: {len(jobs)}; "
@@ -1142,7 +1160,7 @@ def main():
         print(f"Planned API requests: {planned}")
         for name in models_to_run:
             model = models[name]
-            target = f" base_url={model.base_url}" if model.provider == ProviderType.LITELLM else ""
+            target = f" base_url={model.base_url}" if model.provider == ProviderType.LOCAL else ""
             print(f"  {name}: {model.provider.value}/{model.model_id}{target}")
             for variant, strategy, _ in jobs:
                 effective_model, effective_prompt = apply_variant(model, PromptConfig(), variant)
@@ -1160,7 +1178,7 @@ def main():
         model_config = models[model_name]
         print(f"\n=== Model {model_name} ({model_config.model_id}) ===", flush=True)
         warmup_ms = None
-        if model_config.provider == ProviderType.LITELLM:
+        if model_config.provider == ProviderType.LOCAL:
             try:
                 warmup_config = replace(
                     model_config,
@@ -1190,7 +1208,7 @@ def main():
                     categories=args.categories, task_ids=args.task_ids, verbose=not args.quiet,
                     variant_label=label, runs=replace(
                         run_config, vary_temperature=run_config.vary_temperature
-                        and model.provider != ProviderType.LITELLM,
+                        and model.provider != ProviderType.LOCAL,
                     ),
                 )
                 future = executor.submit(

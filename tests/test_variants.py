@@ -10,8 +10,15 @@ import openai
 import pytest
 
 from benchmark import runner
-from benchmark.config import ModelConfig, PromptConfig, ProviderType, model_config_from_dict
-from benchmark.endpoints import normalize_base_url
+from benchmark.config import (
+    ModelConfig,
+    PromptConfig,
+    ProviderType,
+    find_models,
+    model_config_from_dict,
+    resolve_models,
+)
+from benchmark.endpoints import local_base_url, normalize_base_url
 from benchmark.models import OpenAIProvider
 from benchmark.reporter import generate_report
 from benchmark.variants import (
@@ -37,12 +44,18 @@ def test_normalize_base_url(value, expected):
     assert normalize_base_url(value) == expected
 
 
+def test_local_base_url_uses_environment(monkeypatch):
+    monkeypatch.setenv("LOCAL_BASE_URL", "http://192.0.2.1:8000/v1")
+    assert local_base_url() == "http://192.0.2.1:8000/v1"
+    assert local_base_url("192.0.2.2:9000") == "http://192.0.2.2:9000/v1"
+
+
 def test_variant_cross_product_and_config_precedence(tmp_path):
     path = tmp_path / "AGENTS.md"
     path.write_text("Use Qiskit 2.x.", encoding="utf-8")
     instruction = load_instructions([str(path)])[0]
     original_model = ModelConfig(
-        provider=ProviderType.LITELLM,
+        provider=ProviderType.LOCAL,
         model_id="local-model",
         temperature=0.6,
         reasoning_effort="medium",
@@ -86,7 +99,7 @@ def test_instruction_file_errors(tmp_path):
 
 def test_model_config_accepts_and_validates_reasoning_effort():
     config = model_config_from_dict({
-        "provider": "litellm",
+        "provider": "local",
         "model_id": "local-model",
         "reasoning_effort": "medium",
         "timeout": 900,
@@ -97,7 +110,7 @@ def test_model_config_accepts_and_validates_reasoning_effort():
     assert config.extra_body == {"chat_template_kwargs": {"enable_thinking": True}}
     with pytest.raises(ValueError, match="Invalid reasoning_effort"):
         model_config_from_dict({
-            "provider": "litellm",
+            "provider": "local",
             "model_id": "local-model",
             "reasoning_effort": "extreme",
         })
@@ -141,7 +154,7 @@ def test_openai_provider_forwards_only_configured_optional_settings(monkeypatch,
 
     monkeypatch.setattr(openai, "OpenAI", FakeClient)
     config = ModelConfig(
-        provider=ProviderType.LITELLM,
+        provider=ProviderType.LOCAL,
         model_id="local-model",
         **options,
     )
@@ -153,12 +166,27 @@ def test_openai_provider_forwards_only_configured_optional_settings(monkeypatch,
     assert {"reasoning_effort", "extra_body", "timeout"} & captured.keys() == expected
 
 
+def test_local_provider_uses_common_endpoint_environment(monkeypatch):
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(openai, "OpenAI", FakeClient)
+    monkeypatch.setenv("LOCAL_API_KEY", "local-test-key")
+    monkeypatch.setenv("LOCAL_BASE_URL", "http://192.0.2.1:8000/v1")
+    OpenAIProvider(ModelConfig(ProviderType.LOCAL, "local-model"))
+    assert captured["api_key"] == "local-test-key"
+    assert captured["base_url"] == "http://192.0.2.1:8000/v1"
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def mock_completions(monkeypatch, handler):
     constructor = openai.OpenAI
-    monkeypatch.setenv("LITELLM_API_KEY", "test-only")
+    monkeypatch.setenv("LOCAL_API_KEY", "test-only")
     monkeypatch.setattr(
         openai, "OpenAI",
         lambda **kw: constructor(http_client=httpx.Client(transport=httpx.MockTransport(handler)),
@@ -231,10 +259,18 @@ def test_spark_wire_requests_grading_and_model_boundaries(monkeypatch, tmp_path)
 
 def test_discovery_does_not_select_hosted_models(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "models.json").write_text(json.dumps({
+    (tmp_path / "models.cloud.json").write_text(json.dumps({
         "paid-hosted-model": {"provider": "openai", "model_id": "hosted"},
     }))
-    monkeypatch.setattr(runner, "discover_models", lambda *_: ["local", "extract", "skip"])
+    discovered_at = []
+
+    def discover(url, api_key):
+        discovered_at.append((url, api_key))
+        return ["local", "extract", "skip"]
+
+    monkeypatch.setenv("LOCAL_BASE_URL", "http://192.0.2.1:8000/v1")
+    monkeypatch.setenv("LOCAL_API_KEY", "local-test-key")
+    monkeypatch.setattr(runner, "discover_models", discover)
     monkeypatch.setattr(sys, "argv", [
         "qk-benchmark", "--discover", "--exclude", "skip", "--all", "--dry-run",
         "--dataset", str(ROOT / "dataset/qiskit_quantumkatas.jsonl"),
@@ -242,9 +278,79 @@ def test_discovery_does_not_select_hosted_models(monkeypatch, tmp_path, capsys):
     ])
     runner.main()
     text = capsys.readouterr().out
-    assert "Models (sequential): local\n" in text
-    assert "Planned API requests: 2\n" in text
-    assert "hosted" not in text and "reasoning_effort=medium" in text
+    assert discovered_at == [("http://192.0.2.1:8000/v1", "local-test-key")]
+    assert "Models (sequential): local, extract\n" in text
+    assert "Planned API requests: 4\n" in text
+    assert "hosted" not in text and "reasoning_effort=None" in text
+
+
+def test_model_id_lookup_and_ambiguity():
+    cloud = ModelConfig(ProviderType.ANTHROPIC, "claude-sonnet-4-6")
+    local = ModelConfig(ProviderType.LOCAL, "local-model")
+    assert resolve_models(
+        ["claude-sonnet-4-6"], {"models.cloud.json": {"sonnet": cloud}}
+    ) == {"claude-sonnet-4-6": cloud}
+    with pytest.raises(ValueError, match="Ambiguous model.*--config models.cloud.json"):
+        resolve_models(
+            ["claude-sonnet-4-6"],
+            {
+                "models.cloud.json": {"sonnet": cloud},
+                "models.custom.json": {"local-alias": cloud, "local": local},
+            },
+        )
+
+
+def test_model_lookup_scans_named_registry_files(monkeypatch, tmp_path):
+    registry = tmp_path / "models.custom.json"
+    registry.write_text(json.dumps({
+        "alias": {"provider": "local", "model_id": "server/model"},
+    }))
+    monkeypatch.chdir(tmp_path)
+    assert find_models(["server/model"])["server/model"].provider is ProviderType.LOCAL
+
+
+def test_list_models_requires_registry_without_config(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["qk-benchmark", "--list-models"])
+    with pytest.raises(SystemExit) as failure:
+        runner.main()
+    assert failure.value.code == 2
+
+
+def test_model_id_cli_lookup_uses_cloud_registry(monkeypatch, capsys, tmp_path):
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setattr(sys, "argv", [
+        "qk-benchmark", "--model", "claude-sonnet-4-6",
+        "--task-ids", "BasicGates/1.1", "--dry-run", "--output", str(tmp_path),
+    ])
+    runner.main()
+    text = capsys.readouterr().out
+    assert "claude-sonnet-4-6: anthropic/claude-sonnet-4-6" in text
+    assert "Planned API requests: 1" in text
+
+
+def test_local_model_cli_lookup_uses_shared_endpoint(monkeypatch, capsys, tmp_path):
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setenv("LOCAL_BASE_URL", "http://192.0.2.1:8000/v1")
+    monkeypatch.setattr(sys, "argv", [
+        "qk-benchmark", "--model", "qwen3.8-flash-next",
+        "--task-ids", "BasicGates/1.1", "--dry-run", "--output", str(tmp_path),
+    ])
+    runner.main()
+    text = capsys.readouterr().out
+    assert "base_url=http://192.0.2.1:8000/v1" in text
+    assert "reasoning_effort=medium" in text
+
+
+def test_list_models_loads_explicit_custom_config(monkeypatch, capsys, tmp_path):
+    registry = tmp_path / "custom.json"
+    registry.write_text(json.dumps({
+        "test-model": {"provider": "local", "model_id": "test/model"},
+    }))
+    monkeypatch.setattr(sys, "argv", [
+        "qk-benchmark", "--list-models", "--config", str(registry),
+    ])
+    runner.main()
+    assert "test-model: local/test/model" in capsys.readouterr().out
 
 
 def test_rejected_effort_fails_variant_not_entire_batch(monkeypatch, tmp_path):

@@ -1,12 +1,12 @@
 """LLM provider implementations for quantum katas benchmark."""
 
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Callable, Optional
-import time
+from typing import Optional
 
 from .config import ModelConfig, ProviderType
-from .endpoints import default_litellm_base_url
+from .endpoints import local_base_url
 
 # Identifier for requests from this benchmark
 USER_AGENT = "quantum-katas-benchmark/0.1.0"
@@ -22,7 +22,7 @@ def resolve_header_value(value: str) -> str:
     """Resolve header value, substituting environment variables.
 
     If the value matches an environment variable name, return the env var value.
-    This allows configs like {"API_KEY": "VLLM_API_KEY"} to resolve to the actual key.
+    This allows configs like {"API_KEY": "LOCAL_API_KEY"} to resolve to the actual key.
     """
     import os
     env_value = os.environ.get(value)
@@ -185,7 +185,7 @@ class AnthropicProvider(Provider):
 
 
 class OpenAIProvider(Provider):
-    """OpenAI GPT provider."""
+    """OpenAI Chat Completions client."""
 
     supported_settings = Provider.supported_settings | {"reasoning_effort", "extra_body", "timeout"}
 
@@ -210,7 +210,10 @@ class OpenAIProvider(Provider):
             "api_key": config.api_key,
             "default_headers": headers,
         }
-        if config.base_url:
+        if config.provider == ProviderType.LOCAL:
+            kwargs["api_key"] = config.api_key or "local-no-key"
+            kwargs["base_url"] = local_base_url(config.base_url)
+        elif config.base_url:
             kwargs["base_url"] = config.base_url
 
         self.client = OpenAI(**kwargs)
@@ -267,28 +270,6 @@ class OpenAIProvider(Provider):
         )
 
 
-class VLLMProvider(OpenAIProvider):
-    """vLLM provider using OpenAI-compatible API.
-
-    Environment variables:
-        VLLM_API_KEY: API key (optional, defaults to "dummy")
-        VLLM_BASE_URL: Base URL (e.g., http://localhost:8000/v1)
-    """
-
-    def __init__(self, config: ModelConfig):
-        import os
-
-        if not config.base_url:
-            config.base_url = os.environ.get("VLLM_BASE_URL")
-        if not config.base_url:
-            raise ValueError(
-                "VLLMProvider requires base_url via config or VLLM_BASE_URL env var"
-            )
-        if not config.api_key:
-            config.api_key = os.environ.get("VLLM_API_KEY", "dummy")
-        super().__init__(config)
-
-
 class GoogleProvider(Provider):
     """Google Gemini provider."""
 
@@ -340,27 +321,6 @@ class GoogleProvider(Provider):
             model_id=self.config.model_id,
             error=error,
         )
-
-
-class LiteLLMProvider(OpenAIProvider):
-    """LiteLLM provider for unified access to multiple LLM providers.
-
-    LiteLLM provides a unified interface to 100+ LLMs including OpenAI, Anthropic,
-    Google, and open-source models. It exposes an OpenAI-compatible API.
-
-    Environment variables:
-        LITELLM_API_KEY: API key for LiteLLM proxy
-        LITELLM_BASE_URL: Host or base URL (default: http://localhost:4000/v1)
-    """
-
-    def __init__(self, config: ModelConfig):
-        import os
-
-        if not config.base_url:
-            config.base_url = default_litellm_base_url()
-        if not config.api_key:
-            config.api_key = os.environ.get("LITELLM_API_KEY", "dummy")
-        super().__init__(config)
 
 
 class QiskitAssistantProvider(Provider):
@@ -432,8 +392,7 @@ def create_provider(config: ModelConfig) -> Provider:
         ProviderType.ANTHROPIC: AnthropicProvider,
         ProviderType.OPENAI: OpenAIProvider,
         ProviderType.GOOGLE: GoogleProvider,
-        ProviderType.LITELLM: LiteLLMProvider,
-        ProviderType.VLLM: VLLMProvider,
+        ProviderType.LOCAL: OpenAIProvider,
         ProviderType.QISKIT_ASSISTANT: QiskitAssistantProvider,
     }
 

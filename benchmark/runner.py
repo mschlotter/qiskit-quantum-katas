@@ -5,6 +5,7 @@ import json
 import math
 import os
 import sys
+import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
@@ -33,6 +34,7 @@ from .endpoints import (
 from .evaluator import EvaluationResult, evaluate_solution
 from .models import GenerationResult, Provider, create_provider
 from .variants import (
+    Instructions,
     Variant,
     apply_variant,
     build_variants,
@@ -142,11 +144,11 @@ class BenchmarkResults:
             "results": [r.to_dict() for r in self.results],
         }
 
-    def save(self, path: Path):
+    def save(self, path: Path, *, exclusive: bool = False):
         """Save results to JSON file."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w") as f:
+        with open(path, "x" if exclusive else "w") as f:
             json.dump(self.to_dict(), f, indent=2)
 
     @property
@@ -496,8 +498,7 @@ def run_single_model_benchmark(
         model_name=model_name,
     )
 
-    output_file = output_dir / f"{model_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-    results.save(output_file)
+    output_file = _save_result(results, output_dir, model_name, model_config)
 
     # Send completion
     if progress_queue:
@@ -583,10 +584,7 @@ def run_single_model_ablation(
         runner = BenchmarkRunner(config=config)
         results = runner.run()
 
-        # Save with descriptive filename
-        safe_strategy = strategy.replace("_", "-")
-        output_file = output_dir / f"{model_name}_{safe_strategy}_{system_prompt}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        results.save(output_file)
+        output_file = _save_result(results, output_dir, model_name, model_config)
 
         model_results.append({
             "strategy": strategy,
@@ -768,10 +766,7 @@ def run_ablation_study(
                 runner = BenchmarkRunner(config=config)
                 results = runner.run(debug=args.debug)
 
-                # Save with descriptive filename
-                safe_strategy = strategy.replace("_", "-")
-                output_file = output_dir / f"{model_name}_{safe_strategy}_{system_prompt}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-                results.save(output_file)
+                output_file = _save_result(results, output_dir, model_name, model_config)
 
                 model_results.append({
                     "strategy": strategy,
@@ -832,6 +827,28 @@ def _safe_filename(value: str) -> str:
     return f"{safe or 'model'}-{hashlib.sha256(value.encode()).hexdigest()[:10]}"
 
 
+def _save_result(
+    results: BenchmarkResults, output_dir: Path, name: str, model: ModelConfig,
+    instructions: Optional[Instructions] = None,
+) -> Path:
+    instruction_id = (
+        f"{_safe_filename(instructions.name[:48])}-{instructions.sha256[:4]}"
+        if instructions and instructions.sha256 else "none"
+    )
+    stem = (
+        f"{_safe_filename(name)}__t-{model.temperature}_"
+        f"r-{model.reasoning_effort or 'none'}_i-{instruction_id}"
+    )
+    while True:
+        now = datetime.now()
+        output = output_dir / f"{stem}_{now:%Y%m%d_%H%M%S}.json"
+        try:
+            results.save(output, exclusive=True)
+            return output
+        except FileExistsError:
+            time.sleep(1 - now.microsecond / 1_000_000)
+
+
 def _run_variant(
     name: str, config: BenchmarkConfig, variant: Variant, warmup_ms: Optional[float], debug: bool
 ) -> tuple[BenchmarkResults, Path]:
@@ -870,9 +887,7 @@ def _run_variant(
         model_name=name, progress_callback=progress if config.verbose else None,
         stop_on_generation_error=model.provider == ProviderType.LOCAL,
     )
-    stem = _safe_filename(name) + (f"__{_safe_filename(label)}" if label else "")
-    output = config.output_dir / f"{stem}_{datetime.now():%Y%m%d_%H%M%S_%f}.json"
-    results.save(output)
+    output = _save_result(results, config.output_dir, name, model, instruction)
     print(f"{display}: {results.passed_tasks}/{results.completed_tasks} passed -> {output}",
           flush=True)
     return results, output
@@ -883,12 +898,12 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description="Run quantum katas benchmark")
-    parser.add_argument("--model", nargs="+", help="One or more model keys")
-    parser.add_argument("--config", help="JSON config file with model definitions")
+    parser.add_argument("--model", "-m", nargs="+", help="One or more model keys")
+    parser.add_argument("--config", "-c", help="JSON config file with model definitions")
     parser.add_argument(
         "--dataset", default="dataset/qiskit_quantumkatas.jsonl", help="Dataset path"
     )
-    parser.add_argument("--output", default="results", help="Output directory")
+    parser.add_argument("--output", "-o", default="results", help="Output directory")
     parser.add_argument("--categories", nargs="+", help="Filter by categories")
     parser.add_argument("--task-ids", nargs="+", help="Filter by task IDs")
     parser.add_argument("--quiet", "-q", action="store_true", help="Suppress task-by-task output")
@@ -896,7 +911,7 @@ def main():
         "--debug", "-d", action="store_true", help="Show raw model responses for failures"
     )
     parser.add_argument(
-        "--list-models", nargs="?", const="__config__", metavar="spark|cloud",
+        "--list-models", "-l", nargs="?", const="__config__", metavar="spark|cloud",
         help="List a named registry (or --config registry) and exit",
     )
     parser.add_argument("--all", action="store_true", help="Run benchmark on all configured models")
@@ -919,15 +934,15 @@ def main():
         "--base-url", help="Full local OpenAI-compatible base URL, e.g. http://host:8000/v1"
     )
     parser.add_argument(
-        "--temperature", nargs="+", type=float, metavar="T",
+        "--temperature", "-t", nargs="+", type=float, metavar="T",
         help="Temperature setting(s) to sweep; omitted means use each model's config",
     )
     parser.add_argument(
-        "--reasoning-effort", nargs="+", choices=REASONING_EFFORTS,
+        "--reasoning-effort", "-r", nargs="+", choices=REASONING_EFFORTS,
         help="Reasoning effort(s) to sweep; omitted means use each model's config",
     )
     parser.add_argument(
-        "--instructions", nargs="+", metavar="FILE_OR_NONE",
+        "--instructions", "-i", nargs="+", metavar="FILE_OR_NONE",
         help="Markdown instruction file(s) to append to the system prompt; use 'none' for baseline",
     )
     parser.add_argument("--max-tokens", type=int, help="Override the model's max output tokens")
@@ -937,7 +952,7 @@ def main():
         help="Local model warm-up timeout (default: 900s)",
     )
     parser.add_argument(
-        "--concurrency", type=int, default=1,
+        "--concurrency", "-x", type=int, default=1,
         help="Concurrent variants for one model only (default: 1; models stay sequential)",
     )
     parser.add_argument(

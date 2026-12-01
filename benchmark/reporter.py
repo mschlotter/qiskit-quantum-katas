@@ -288,7 +288,7 @@ def load_all_results(results_dir: Path) -> list[tuple[Path, dict]]:
     results = []
 
     for path in results_dir.glob("*.json"):
-        if path.name.startswith("checkpoint_"):
+        if path.name.startswith(("checkpoint_", "ablation_summary_")):
             continue
         try:
             data = load_results(path)
@@ -675,7 +675,7 @@ def main():
         help="Directory containing result JSON files (default: results)",
     )
     parser.add_argument(
-        "--output",
+        "--output", "-o",
         help="Output file for comparison report (default: print to stdout)",
     )
     parser.add_argument(

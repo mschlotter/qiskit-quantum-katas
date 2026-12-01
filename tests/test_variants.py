@@ -2,6 +2,7 @@ import hashlib
 import json
 import sys
 import threading
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -202,10 +203,16 @@ def completion(body, content):
     })
 
 
-def test_spark_wire_requests_grading_and_model_boundaries(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("instruction_file", "expected_name"),
+    [("AGENTS.md", "AGENTS"), ("quantum guide.md", "quantum-guide")],
+)
+def test_spark_wire_requests_grading_and_model_boundaries(
+    monkeypatch, tmp_path, instruction_file, expected_name
+):
     with (ROOT / "dataset/qiskit_quantumkatas.jsonl").open(encoding="utf-8") as data:
         task = json.loads(next(data))
-    instructions = tmp_path / "AGENTS.md"
+    instructions = tmp_path / instruction_file
     instructions.write_bytes(b"Use Qiskit circuits.\r\n")
     output = tmp_path / "results"
     requests = []
@@ -249,12 +256,44 @@ def test_spark_wire_requests_grading_and_model_boundaries(monkeypatch, tmp_path)
 
     results = [json.loads(p.read_bytes()) for p in output.glob("*.json")]
     assert len(results) == 4
+    expected_digest = hashlib.sha256(instructions.read_bytes()).hexdigest()
+    for model in models:
+        for temperature in ("0.15", "0.85"):
+            assert len(list(output.glob(
+                f"{model}__t-{temperature}_r-medium_i-{expected_name}-{expected_digest[:4]}"
+                "_????????_??????.json"
+            ))) == 1
     for result in results:
         assert result["total_tasks"] == result["passed_tasks"] == 1
         settings = result["run_settings"]
-        expected_digest = hashlib.sha256(instructions.read_bytes()).hexdigest()
         assert settings["instructions_sha256"] == expected_digest
         assert settings["variant"] in generate_report(result).display_name
+
+
+def test_result_names_preserve_existing_files_on_same_second(monkeypatch, tmp_path):
+    class Clock:
+        now_value = datetime(2026, 12, 1, 12, 0, 0)
+
+        @classmethod
+        def now(cls):
+            return cls.now_value
+
+    def advance_clock(_seconds):
+        Clock.now_value = datetime(2026, 12, 1, 12, 0, 1)
+
+    monkeypatch.setattr(runner, "datetime", Clock)
+    monkeypatch.setattr(runner.time, "sleep", advance_clock)
+    model = ModelConfig(ProviderType.LOCAL, "model", temperature=0.25)
+    first = runner.BenchmarkResults("model", "local", 0, 0, 0, 0, 0, [], "start")
+    second = runner.BenchmarkResults("model", "local", 1, 0, 0, 0, 0, [], "start")
+
+    first_path = runner._save_result(first, tmp_path, "model", model)
+    second_path = runner._save_result(second, tmp_path, "model", model)
+
+    assert first_path.name == "model__t-0.25_r-none_i-none_20261201_120000.json"
+    assert second_path.name == "model__t-0.25_r-none_i-none_20261201_120001.json"
+    assert json.loads(first_path.read_text())["total_tasks"] == 0
+    assert json.loads(second_path.read_text())["total_tasks"] == 1
 
 
 def test_discovery_does_not_select_hosted_models(monkeypatch, tmp_path, capsys):
@@ -347,10 +386,24 @@ def test_list_models_loads_explicit_custom_config(monkeypatch, capsys, tmp_path)
         "test-model": {"provider": "local", "model_id": "test/model"},
     }))
     monkeypatch.setattr(sys, "argv", [
-        "qk-benchmark", "--list-models", "--config", str(registry),
+        "qk-benchmark", "-l", "-c", str(registry),
     ])
     runner.main()
     assert "test-model: local/test/model" in capsys.readouterr().out
+
+
+def test_benchmark_short_options(monkeypatch, capsys, tmp_path):
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setattr(sys, "argv", [
+        "qk-benchmark", "-c", "models.spark.json", "-m", "qwen3.8-flash-next",
+        "-t", "0.3", "-r", "medium", "-i", "none", "-x", "2", "-o", str(tmp_path),
+        "--task-ids", "BasicGates/1.1", "--dry-run",
+    ])
+    runner.main()
+
+    text = capsys.readouterr().out
+    assert "concurrency within a model: 2" in text
+    assert "temperature=0.3, reasoning_effort=medium" in text
 
 
 def test_rejected_effort_fails_variant_not_entire_batch(monkeypatch, tmp_path):
@@ -377,5 +430,5 @@ def test_rejected_effort_fails_variant_not_entire_batch(monkeypatch, tmp_path):
     assert failure.value.code == 1
     assert efforts == ["high", "xhigh"]
     assert len(list(tmp_path.glob("checkpoint_*reasoning-high.json"))) == 1
-    result, = tmp_path.glob("qwen3.8-flash-next__reasoning-xhigh_*.json")
+    result, = tmp_path.glob("qwen3.8-flash-next__t-0.6_r-xhigh_i-none_????????_??????.json")
     assert json.loads(result.read_bytes())["completed_tasks"] == 1

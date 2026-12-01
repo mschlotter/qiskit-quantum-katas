@@ -5,22 +5,28 @@ Run the benchmark for a specific model, constructing the correct `qk-benchmark` 
 $ARGUMENTS
 
 The user provides:
-- **Model name** (required): A model key from `models.json`
+- **Model name** (required): A key from the selected registry or a discovered LiteLLM route
 - Optional flags (these map to the actual `qk-benchmark` CLI flags):
   - `--strategy` or `--prompt-strategy`: `zero_shot|few_shot_1|few_shot_3|few_shot_5|chain_of_thought` (CLI flag: `--prompt-strategy`)
   - `--system-prompt default|minimal|detailed|chain_of_thought`
   - `--categories CATEGORY1 CATEGORY2 ...` to run only specific categories
   - `--task-ids TASK1 TASK2 ...` to run specific tasks
   - `--ablation` to run all 7 prompting strategy combinations
-  - `--parallel [N]` to run in parallel (useful with `--all`)
+  - `--parallel [N]` for hosted runs only, not for Spark
   - `--num-runs N` for multiple runs per task (for statistical analysis)
+  - `--temperature T [T ...]` to sweep temperatures
+  - `--reasoning-effort none|minimal|low|medium|high|xhigh [..]` to sweep reasoning effort (supported levels depend on the model)
+  - `--instructions FILE [FILE ...]` to inject Markdown instructions (`none` adds a baseline)
+  - `--concurrency N` to run variants of one model concurrently (models remain sequential)
+  - `--host HOST` or `--base-url URL` to override the LiteLLM endpoint
+  - `--dry-run` to preview variants and request count
   - `--aggregate majority|any|all` for multi-run aggregation
   - `--debug` / `-d` to show raw responses for failures
   - `--quiet` / `-q` to suppress per-task output
 
 ## Instructions
 
-1. Parse the model name from the first argument. Read `models.json` to verify the model exists as a key. Note: when `models.json` exists in the project root (which it does), the CLI loads ONLY those models -- built-in models from `benchmark/config.py` are NOT merged in. If the model name isn't found in `models.json`, show the available model keys from that file and stop.
+1. Verify the name in the selected registry: `models.spark.json` for Spark, `models.json` otherwise. Use `--discover --list-models` for live LiteLLM routes. An explicit `--config` replaces the default registry.
 
 2. Display the model configuration:
    ```
@@ -34,6 +40,9 @@ The user provides:
    ```
    uv run qk-benchmark --model {model_name}
    ```
+   For Spark local models, use `--config models.spark.json`; models must run sequentially.
+   Do not add `--parallel`. A per-model failure is reported and the runner continues with
+   the next model. The injected instruction text is appended to the system prompt.
    Add any optional flags the user specified, mapping `--strategy` to the CLI's `--prompt-strategy` flag. If no strategy is specified, the default is `zero_shot` with `default` system prompt.
 
 4. Show the constructed command to the user and ask for confirmation before running:

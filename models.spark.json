@@ -1,0 +1,51 @@
+{
+  "qwen3.8-27b-hauhau": {
+    "provider": "litellm",
+    "model_id": "qwen3.8-27b-hauhau",
+    "max_tokens": 16384,
+    "temperature": 0.6,
+    "reasoning_effort": "medium"
+  },
+  "qwen3.8-27b": {
+    "provider": "litellm",
+    "model_id": "qwen3.8-27b",
+    "max_tokens": 16384,
+    "temperature": 0.6,
+    "reasoning_effort": "medium"
+  },
+  "muse-glimmer-30b": {
+    "provider": "litellm",
+    "model_id": "muse-glimmer-30b",
+    "max_tokens": 16384,
+    "temperature": 0.6,
+    "reasoning_effort": "medium"
+  },
+  "gemma-4-26b": {
+    "provider": "litellm",
+    "model_id": "gemma-4-26b",
+    "max_tokens": 16384,
+    "temperature": 0.6,
+    "reasoning_effort": "medium"
+  },
+  "gemma-4-31b": {
+    "provider": "litellm",
+    "model_id": "gemma-4-31b",
+    "max_tokens": 16384,
+    "temperature": 0.6,
+    "reasoning_effort": "medium"
+  },
+  "granite-4.2-30b": {
+    "provider": "litellm",
+    "model_id": "granite-4.2-30b",
+    "max_tokens": 16384,
+    "temperature": 0.6,
+    "reasoning_effort": "medium"
+  },
+  "qwen3.8-flash-next": {
+    "provider": "litellm",
+    "model_id": "qwen3.8-flash-next",
+    "max_tokens": 16384,
+    "temperature": 0.6,
+    "reasoning_effort": "medium"
+  }
+}

@@ -6,6 +6,7 @@ from typing import Callable, Optional
 import time
 
 from .config import ModelConfig, ProviderType
+from .endpoints import default_litellm_base_url
 
 # Identifier for requests from this benchmark
 USER_AGENT = "quantum-katas-benchmark/0.1.0"
@@ -69,10 +70,16 @@ class GenerationResult:
     model_id: str
     error: Optional[str] = None
     retries: int = 0
+    reasoning_tokens: Optional[int] = None
+    finish_reason: Optional[str] = None
 
 
 class Provider(ABC):
     """Abstract base class for LLM providers."""
+
+    # ModelConfig fields this provider actually sends; the runner records and warns
+    # about set-but-unsupported fields instead of silently dropping them.
+    supported_settings: frozenset[str] = frozenset({"temperature", "max_tokens"})
 
     def __init__(
         self,
@@ -180,6 +187,8 @@ class AnthropicProvider(Provider):
 class OpenAIProvider(Provider):
     """OpenAI GPT provider."""
 
+    supported_settings = Provider.supported_settings | {"reasoning_effort", "extra_body", "timeout"}
+
     def __init__(self, config: ModelConfig):
         super().__init__(config)
         try:
@@ -212,6 +221,8 @@ class OpenAIProvider(Provider):
         content = ""
         input_tokens = 0
         output_tokens = 0
+        reasoning_tokens = None
+        finish_reason = None
 
         try:
             messages = []
@@ -219,16 +230,27 @@ class OpenAIProvider(Provider):
                 messages.append({"role": "system", "content": system_prompt})
             messages.append({"role": "user", "content": prompt})
 
-            response = self.client.chat.completions.create(
-                model=self.config.model_id,
-                max_tokens=self.config.max_tokens,
-                temperature=self.config.temperature,
-                messages=messages,
-            )
+            request = {
+                "model": self.config.model_id,
+                "max_tokens": self.config.max_tokens,
+                "temperature": self.config.temperature,
+                "messages": messages,
+            }
+            if self.config.reasoning_effort:
+                request["reasoning_effort"] = self.config.reasoning_effort
+            if self.config.extra_body:
+                request["extra_body"] = self.config.extra_body
+            if self.config.timeout:
+                request["timeout"] = self.config.timeout
+
+            response = self.client.chat.completions.create(**request)
             content = response.choices[0].message.content or ""
+            finish_reason = response.choices[0].finish_reason
             if response.usage:
                 input_tokens = response.usage.prompt_tokens
                 output_tokens = response.usage.completion_tokens
+                details = getattr(response.usage, "completion_tokens_details", None)
+                reasoning_tokens = getattr(details, "reasoning_tokens", None)
         except Exception as e:
             error = str(e)
 
@@ -240,6 +262,8 @@ class OpenAIProvider(Provider):
             latency_ms=latency_ms,
             model_id=self.config.model_id,
             error=error,
+            reasoning_tokens=reasoning_tokens,
+            finish_reason=finish_reason,
         )
 
 
@@ -326,14 +350,14 @@ class LiteLLMProvider(OpenAIProvider):
 
     Environment variables:
         LITELLM_API_KEY: API key for LiteLLM proxy
-        LITELLM_BASE_URL: Base URL (default: http://localhost:4000/v1)
+        LITELLM_BASE_URL: Host or base URL (default: http://localhost:4000/v1)
     """
 
     def __init__(self, config: ModelConfig):
         import os
 
         if not config.base_url:
-            config.base_url = os.environ.get("LITELLM_BASE_URL", "http://localhost:4000/v1")
+            config.base_url = default_litellm_base_url()
         if not config.api_key:
             config.api_key = os.environ.get("LITELLM_API_KEY", "dummy")
         super().__init__(config)

@@ -8,6 +8,9 @@ import json
 import os
 
 
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+
 class ProviderType(Enum):
     """Supported LLM providers."""
 
@@ -30,9 +33,25 @@ class ModelConfig:
     max_tokens: int = 4096
     temperature: float = 0.0
     headers: Optional[dict[str, str]] = None
+    # Only forwarded to OpenAI-compatible endpoints, and only when set.
+    reasoning_effort: Optional[str] = None
+    timeout: Optional[float] = None  # per-request timeout in seconds
+    extra_body: Optional[dict] = None  # extra request-body fields, e.g. chat_template_kwargs
 
     def __post_init__(self):
-        """Load API key from environment if not provided."""
+        """Validate reasoning effort and load the API key from the environment if not provided."""
+        if (
+            self.reasoning_effort is not None
+            and self.reasoning_effort not in REASONING_EFFORTS
+        ):
+            raise ValueError(
+                f"Invalid reasoning_effort '{self.reasoning_effort}'. "
+                f"Valid: {list(REASONING_EFFORTS)}"
+            )
+        if self.extra_body is not None:
+            reserved = {"model", "temperature", "reasoning_effort", "max_tokens", "messages"}
+            if not isinstance(self.extra_body, dict) or reserved.intersection(self.extra_body):
+                raise ValueError("extra_body must be an object and cannot override run settings")
         if self.api_key is None:
             env_var_map = {
                 ProviderType.ANTHROPIC: "ANTHROPIC_API_KEY",
@@ -99,12 +118,17 @@ class PromptConfig:
     system_prompt: str = "default"  # key in SYSTEM_PROMPTS or custom string
     few_shot_examples: Optional[list[dict]] = None  # For few-shot, list of {prompt, solution}
     include_imports: bool = False  # Whether to include common imports in prompt
+    instructions: Optional[str] = None  # Markdown text appended to the system prompt
+    instructions_source: Optional[str] = None  # Display name of the instructions file
 
     def get_system_prompt(self) -> str:
-        """Get the actual system prompt string."""
-        if self.system_prompt in SYSTEM_PROMPTS:
-            return SYSTEM_PROMPTS[self.system_prompt]
-        return self.system_prompt
+        """Get the actual system prompt string, including injected instructions."""
+        base = SYSTEM_PROMPTS.get(self.system_prompt, self.system_prompt)
+        if not self.instructions:
+            return base
+        source = f" (from {self.instructions_source})" if self.instructions_source else ""
+        marker = f"Additional project instructions{source}:"
+        return f"{base}\n\n---\n{marker}\n\n{self.instructions.strip()}"
 
 
 @dataclass
@@ -115,6 +139,7 @@ class RunConfig:
     temperatures: list[float] = field(default_factory=lambda: [0.0])  # Temperatures to test
     seed: Optional[int] = None  # Base seed for reproducibility
     aggregate_method: str = "majority"  # How to aggregate: "majority", "any", "all"
+    vary_temperature: bool = True
 
 
 @dataclass
@@ -141,6 +166,7 @@ class BenchmarkConfig:
     task_ids: Optional[list[str]] = None
     categories: Optional[list[str]] = None
     verbose: bool = False
+    variant_label: str = ""
 
     def __post_init__(self):
         """Convert paths if needed."""
@@ -229,6 +255,9 @@ def model_config_from_dict(data: dict) -> ModelConfig:
         max_tokens=data.get("max_tokens", 4096),
         temperature=data.get("temperature", 0.0),
         headers=data.get("headers"),
+        reasoning_effort=data.get("reasoning_effort"),
+        timeout=data.get("timeout"),
+        extra_body=data.get("extra_body"),
     )
 
 
@@ -242,7 +271,10 @@ def load_models_from_json(path: Union[str, Path]) -> dict[str, ModelConfig]:
         "model_id": "model-id-string",
         "base_url": "optional-base-url",
         "max_tokens": 4096,
-        "temperature": 0.0
+        "temperature": 0.0,
+        "reasoning_effort": "none|minimal|low|medium|high|xhigh (optional)",
+        "timeout": 600,
+        "extra_body": {"optional": "extra request-body fields"}
       }
     }
 
@@ -279,6 +311,12 @@ def save_models_to_json(path: Union[str, Path], models: Optional[dict[str, Model
         }
         if config.headers:
             model_data["headers"] = config.headers
+        if config.reasoning_effort:
+            model_data["reasoning_effort"] = config.reasoning_effort
+        if config.timeout:
+            model_data["timeout"] = config.timeout
+        if config.extra_body:
+            model_data["extra_body"] = config.extra_body
         data[name] = model_data
 
     with open(path, "w") as f:

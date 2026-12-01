@@ -1,30 +1,45 @@
 """Benchmark runner for quantum katas dataset."""
 
+import hashlib
 import json
-from dataclasses import dataclass, field, asdict
+import math
+import os
+import sys
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
-import sys
 
 from dotenv import load_dotenv
 
-# Load .env file if present
-load_dotenv()
-
 from .config import (
+    MODELS,
+    REASONING_EFFORTS,
     BenchmarkConfig,
     ModelConfig,
-    get_model_config,
-    load_models_from_json,
-    MODELS,
-    PromptStrategy,
     PromptConfig,
+    PromptStrategy,
+    ProviderType,
     RunConfig,
-    SYSTEM_PROMPTS,
+    load_models_from_json,
 )
-from .models import Provider, create_provider, GenerationResult
-from .evaluator import evaluate_solution, EvaluationResult
+from .endpoints import (
+    DEFAULT_DISCOVER_EXCLUDE,
+    default_litellm_base_url,
+    discover_models,
+    normalize_base_url,
+)
+from .evaluator import EvaluationResult, evaluate_solution
+from .models import GenerationResult, Provider, create_provider
+from .variants import (
+    Variant,
+    apply_variant,
+    build_variants,
+    load_instructions,
+)
+
+load_dotenv()
 
 
 def load_few_shot_examples(dataset_path: Path, n: int, exclude_ids: list[str] = None) -> list[dict]:
@@ -109,6 +124,7 @@ class BenchmarkResults:
     results: list[TaskResult]
     start_time: str
     end_time: Optional[str] = None
+    run_settings: Optional[dict] = None
 
     def to_dict(self) -> dict:
         return {
@@ -122,6 +138,7 @@ class BenchmarkResults:
             "pass_rate": self.passed_tasks / self.completed_tasks if self.completed_tasks > 0 else 0,
             "start_time": self.start_time,
             "end_time": self.end_time,
+            "run_settings": self.run_settings,
             "results": [r.to_dict() for r in self.results],
         }
 
@@ -154,6 +171,24 @@ class Task:
         return self.task_id.split("/")[0]
 
 
+def load_tasks(
+    path: Path, task_ids: Optional[list[str]] = None, categories: Optional[list[str]] = None,
+) -> list[Task]:
+    with path.open(encoding="utf-8") as rows:
+        tasks = (
+            Task(
+                row["task_id"], row["prompt"], row["canonical_solution"],
+                row["test"], row["entry_point"],
+            )
+            for row in map(json.loads, rows)
+        )
+        return [
+            task for task in tasks
+            if (not task_ids or task.task_id in task_ids)
+            and (not categories or task.category in categories)
+        ]
+
+
 class BenchmarkRunner:
     """Runs benchmarks against LLM providers."""
 
@@ -180,30 +215,9 @@ class BenchmarkRunner:
         if dataset_path:
             self.config.dataset_path = Path(dataset_path)
 
-        self.tasks: list[Task] = []
-        self._load_dataset()
-
-    def _load_dataset(self):
-        """Load tasks from JSONL dataset."""
-        with open(self.config.dataset_path) as f:
-            for line in f:
-                data = json.loads(line)
-                task = Task(
-                    task_id=data["task_id"],
-                    prompt=data["prompt"],
-                    canonical_solution=data["canonical_solution"],
-                    test=data["test"],
-                    entry_point=data["entry_point"],
-                )
-                # Filter by category if specified
-                if self.config.categories:
-                    if task.category not in self.config.categories:
-                        continue
-                # Filter by task_id if specified
-                if self.config.task_ids:
-                    if task.task_id not in self.config.task_ids:
-                        continue
-                self.tasks.append(task)
+        self.tasks = load_tasks(
+            self.config.dataset_path, self.config.task_ids, self.config.categories
+        )
 
     def _prepare_prompt(self, task: Task) -> tuple[str, str]:
         """Prepare the prompt and system prompt for a task.
@@ -236,7 +250,7 @@ class BenchmarkRunner:
 
         # Adjust temperature for multiple runs
         original_temp = self.model_config.temperature
-        if self.config.runs.num_runs > 1 and run_idx > 0:
+        if self.config.runs.num_runs > 1 and run_idx > 0 and self.config.runs.vary_temperature:
             # Use slightly different temperatures for variance
             temps = self.config.runs.temperatures
             if len(temps) > 1:
@@ -245,10 +259,10 @@ class BenchmarkRunner:
                 # Add small variance for multiple runs
                 self.model_config.temperature = min(0.3, 0.1 * run_idx)
 
-        generation = self.provider.generate(task_prompt, system_prompt)
-
-        # Restore temperature
-        self.model_config.temperature = original_temp
+        try:
+            generation = self.provider.generate(task_prompt, system_prompt)
+        finally:
+            self.model_config.temperature = original_temp
 
         if generation.error:
             evaluation = EvaluationResult(
@@ -273,6 +287,8 @@ class BenchmarkRunner:
         progress_callback: Optional[callable] = None,
         model_name: Optional[str] = None,
         debug: bool = False,
+        run_settings: Optional[dict] = None,
+        stop_on_generation_error: bool = False,
     ) -> BenchmarkResults:
         """Run the benchmark on all tasks.
 
@@ -296,16 +312,20 @@ class BenchmarkRunner:
             error_tasks=0,
             results=[],
             start_time=datetime.now().isoformat(),
+            run_settings={
+                "num_runs": num_runs,
+                "aggregate": self.config.runs.aggregate_method,
+                "vary_temperature": self.config.runs.vary_temperature and num_runs > 1,
+                "prompt_strategy": self.config.prompt.strategy.value,
+                "system_prompt": self.config.prompt.system_prompt,
+                **(run_settings or {}),
+            },
         )
 
-        # Store run metadata
-        results_metadata = {
-            "num_runs": num_runs,
-            "prompt_strategy": self.config.prompt.strategy.value,
-            "system_prompt": self.config.prompt.system_prompt,
-        }
-
-        checkpoint_path = self.config.output_dir / f"checkpoint_{self.model_config.model_id}.json"
+        checkpoint_id = _safe_filename(model_name)
+        if self.config.variant_label:
+            checkpoint_id += "__" + _safe_filename(self.config.variant_label)
+        checkpoint_path = self.config.output_dir / f"checkpoint_{checkpoint_id}.json"
 
         for i, task in enumerate(self.tasks):
             if verbose:
@@ -315,6 +335,9 @@ class BenchmarkRunner:
             all_runs = []
             for run_idx in range(num_runs):
                 generation, evaluation = self._run_single_task(task, run_idx)
+                if generation.error and stop_on_generation_error:
+                    results.save(checkpoint_path)
+                    raise RuntimeError(f"{task.task_id}: generation failed: {generation.error}")
                 all_runs.append((generation, evaluation))
 
             # Aggregate results from multiple runs
@@ -802,32 +825,122 @@ def run_ablation_study(
     print(f"Summary saved to: {summary_file}")
 
 
+def _safe_filename(value: str) -> str:
+    """Make a model or variant name safe for an output filename."""
+    import re
+
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-")[:96]
+    if safe == value and safe:
+        return safe
+    return f"{safe or 'model'}-{hashlib.sha256(value.encode()).hexdigest()[:10]}"
+
+
+def _run_variant(
+    name: str, config: BenchmarkConfig, variant: Variant, warmup_ms: Optional[float], debug: bool
+) -> tuple[BenchmarkResults, Path]:
+    runner = BenchmarkRunner(config=config)
+    model = runner.model_config
+    instruction = variant.instructions
+    label = config.variant_label
+    ignored = [
+        key for key in ("temperature", "max_tokens", "timeout", "reasoning_effort", "extra_body")
+        if getattr(model, key) is not None and key not in runner.provider.supported_settings
+    ]
+    display = f"{name} [{label}]" if label else name
+    if ignored:
+        print(f"{display}: settings ignored by provider: {', '.join(ignored)}", file=sys.stderr)
+    settings = {
+        "model_name": name,
+        "variant": label,
+        "temperature": model.temperature,
+        "reasoning_effort": model.reasoning_effort,
+        "instructions_file": str(instruction.path) if instruction and instruction.path else None,
+        "instructions_sha256": instruction.sha256 if instruction else None,
+        "base_url": model.base_url if model.provider == ProviderType.LITELLM else None,
+        "max_tokens": model.max_tokens,
+        "timeout": model.timeout,
+        "warmup_ms": warmup_ms,
+        "ignored_settings": ignored,
+    }
+
+    def progress(_name, completed, total, passed, status):
+        task = runner.tasks[completed - 1]
+        print(f"[{display}] {completed}/{total} {task.task_id}: {status} ({passed} passed)",
+              flush=True)
+
+    results = runner.run(
+        debug=debug, run_settings=settings, verbose=False,
+        model_name=name, progress_callback=progress if config.verbose else None,
+        stop_on_generation_error=model.provider == ProviderType.LITELLM,
+    )
+    stem = _safe_filename(name) + (f"__{_safe_filename(label)}" if label else "")
+    output = config.output_dir / f"{stem}_{datetime.now():%Y%m%d_%H%M%S_%f}.json"
+    results.save(output)
+    print(f"{display}: {results.passed_tasks}/{results.completed_tasks} passed -> {output}",
+          flush=True)
+    return results, output
+
+
 def main():
     """CLI entry point."""
     import argparse
-    from concurrent.futures import ProcessPoolExecutor, as_completed
 
     parser = argparse.ArgumentParser(description="Run quantum katas benchmark")
-    parser.add_argument("--model", help="Model name (e.g., claude-sonnet, gpt-4o)")
+    parser.add_argument("--model", nargs="+", help="One or more model keys")
     parser.add_argument("--config", help="JSON config file with model definitions")
-    parser.add_argument("--dataset", default="dataset/qiskit_quantumkatas.jsonl", help="Dataset path")
+    parser.add_argument(
+        "--dataset", default="dataset/qiskit_quantumkatas.jsonl", help="Dataset path"
+    )
     parser.add_argument("--output", default="results", help="Output directory")
     parser.add_argument("--categories", nargs="+", help="Filter by categories")
     parser.add_argument("--task-ids", nargs="+", help="Filter by task IDs")
     parser.add_argument("--quiet", "-q", action="store_true", help="Suppress task-by-task output")
-    parser.add_argument("--debug", "-d", action="store_true", help="Show raw model responses for failed tasks")
+    parser.add_argument(
+        "--debug", "-d", action="store_true", help="Show raw model responses for failures"
+    )
     parser.add_argument("--list-models", action="store_true", help="List available models and exit")
     parser.add_argument("--all", action="store_true", help="Run benchmark on all configured models")
     parser.add_argument(
-        "--parallel", "-p",
-        type=int,
-        nargs="?",
-        const=0,
-        default=None,
-        help="Run models in parallel (optionally specify max workers, default: number of models)",
+        "--discover", action="store_true", help="Discover LiteLLM models from GET /v1/models"
+    )
+    parser.add_argument(
+        "--exclude", nargs="+", default=None, metavar="MODEL",
+        help="Model IDs to skip when discovering (default excludes extract)",
+    )
+    parser.add_argument(
+        "--host",
+        help="LiteLLM host or host:port (default port 4000); mutually exclusive with --base-url",
+    )
+    parser.add_argument(
+        "--base-url", help="Full OpenAI-compatible base URL, e.g. http://host:4000/v1"
+    )
+    parser.add_argument(
+        "--temperature", nargs="+", type=float, metavar="T",
+        help="Temperature setting(s) to sweep; omitted means use each model's config",
+    )
+    parser.add_argument(
+        "--reasoning-effort", nargs="+", choices=REASONING_EFFORTS,
+        help="Reasoning effort(s) to sweep; omitted means use each model's config",
+    )
+    parser.add_argument(
+        "--instructions", nargs="+", metavar="FILE_OR_NONE",
+        help="Markdown instruction file(s) to append to the system prompt; use 'none' for baseline",
+    )
+    parser.add_argument("--max-tokens", type=int, help="Override the model's max output tokens")
+    parser.add_argument("--timeout", type=float, help="Per-request timeout in seconds")
+    parser.add_argument(
+        "--load-timeout", type=float, help="LiteLLM warm-up timeout (default: 900s)"
+    )
+    parser.add_argument(
+        "--concurrency", type=int, default=1,
+        help="Concurrent variants for one model only (default: 1; models stay sequential)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print run plan and request count without calling models",
     )
 
-    # Prompting options
     parser.add_argument(
         "--prompt-strategy",
         choices=["zero_shot", "few_shot_1", "few_shot_3", "few_shot_5", "chain_of_thought"],
@@ -835,207 +948,295 @@ def main():
         help="Prompting strategy (default: zero_shot)",
     )
     parser.add_argument(
-        "--system-prompt",
+        "--system-prompt", nargs="+",
         choices=["default", "minimal", "detailed", "chain_of_thought"],
-        default="default",
-        help="System prompt variant (default: default)",
-    )
-
-    # Multiple runs options
-    parser.add_argument(
-        "--num-runs",
-        type=int,
-        default=1,
-        help="Number of runs per task for statistical analysis (default: 1)",
+        help="System prompt variant(s) to sweep (default: default)",
     )
     parser.add_argument(
-        "--aggregate",
-        choices=["majority", "any", "all"],
-        default="majority",
-        help="How to aggregate multiple runs: majority, any, all (default: majority)",
-    )
-
-    # Ablation study options
-    parser.add_argument(
-        "--ablation",
-        action="store_true",
-        help="Run all prompting strategy combinations (ignores --prompt-strategy and --system-prompt)",
+        "--num-runs", type=int, default=1, help="Number of runs per task (default: 1)"
     )
     parser.add_argument(
-        "--ablation-strategies",
-        nargs="+",
+        "--aggregate", choices=["majority", "any", "all"], default="majority",
+        help="How to aggregate multiple runs (default: majority)",
+    )
+    parser.add_argument(
+        "--ablation", action="store_true", help="Run prompting ablation configurations"
+    )
+    parser.add_argument(
+        "--ablation-strategies", nargs="+",
         choices=["zero_shot", "few_shot_1", "few_shot_3", "few_shot_5", "chain_of_thought"],
         default=None,
-        help="Specific strategies to include in ablation (default: all)",
     )
-
+    parser.add_argument(
+        "--parallel", "-p", type=int, nargs="?", const=0, default=None,
+        help="Parallel hosted models only; incompatible with local models and variant sweeps",
+    )
     args = parser.parse_args()
 
-    # Load models from config file or use built-in
-    # Priority: --config flag > models.json in cwd > built-in MODELS
-    # When using JSON config, only those models are available (no merging with built-ins)
-    if args.config:
-        models = load_models_from_json(args.config)
-    elif Path("models.json").exists():
-        models = load_models_from_json("models.json")
-    else:
-        models = MODELS
+    if args.host and args.base_url:
+        parser.error("--host and --base-url are mutually exclusive")
+    if args.exclude and not args.discover:
+        parser.error("--exclude requires --discover")
+    if args.concurrency < 1:
+        parser.error("--concurrency must be at least 1")
+    if args.num_runs < 1:
+        parser.error("--num-runs must be at least 1")
+    if args.max_tokens is not None and args.max_tokens < 1:
+        parser.error("--max-tokens must be at least 1")
+    for timeout in (args.timeout, args.load_timeout):
+        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+            parser.error("Timeouts must be finite and positive")
+    if any(not (0 <= value <= 2) for value in args.temperature or []):
+        parser.error("Temperature must be between 0 and 2")
 
-    # List models if requested
+    try:
+        address = args.host or args.base_url
+        endpoint = normalize_base_url(address) if address else None
+        if args.config:
+            models = load_models_from_json(args.config)
+        elif args.discover:
+            models = {}  # never import hosted models or their credentials into a discovery run
+        elif address and Path("models.spark.json").is_file():
+            models = load_models_from_json("models.spark.json")
+        elif Path("models.json").exists():
+            models = load_models_from_json("models.json")
+        else:
+            models = dict(MODELS)
+        if args.discover:
+            if any(cfg.provider != ProviderType.LITELLM for cfg in models.values()):
+                parser.error("--discover requires a LiteLLM-only registry")
+            endpoint = endpoint or default_litellm_base_url()
+            discovered = discover_models(endpoint, os.environ.get("LITELLM_API_KEY"))
+            excluded = set(DEFAULT_DISCOVER_EXCLUDE).union(args.exclude or [])
+            models = {
+                name: cfg for name, cfg in models.items()
+                if name not in excluded and cfg.model_id not in excluded
+            }
+            existing = excluded.union(models, (cfg.model_id for cfg in models.values()))
+            for model_id in discovered:
+                if model_id not in existing:
+                    models[model_id] = ModelConfig(
+                        ProviderType.LITELLM, model_id,
+                        temperature=0.6, reasoning_effort="medium", max_tokens=16384,
+                    )
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.error(str(error))
+
     if args.list_models:
         print("Available models:")
-        for name in sorted(models.keys()):
+        for name in sorted(models):
             cfg = models[name]
             print(f"  {name}: {cfg.provider.value}/{cfg.model_id}")
-        sys.exit(0)
+        return
 
-    # Determine which models to run
+    if args.all and args.model:
+        parser.error("Use either --model or --all, not both")
     if args.all:
-        models_to_run = list(models.keys())
+        models_to_run = list(models)
     elif args.model:
-        if args.model not in models:
-            available = ", ".join(sorted(models.keys()))
-            print(f"Error: Unknown model '{args.model}'. Available: {available}", file=sys.stderr)
-            sys.exit(1)
-        models_to_run = [args.model]
-    else:
-        print("Error: --model or --all is required", file=sys.stderr)
-        sys.exit(1)
-
-    # Ensure output directory exists
-    output_dir = Path(args.output)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    # Handle ablation mode - run all prompting combinations
-    if args.ablation:
-        run_ablation_study(
-            models_to_run=models_to_run,
-            models=models,
-            args=args,
-            output_dir=output_dir,
-        )
-        sys.exit(0)
-
-    # Create prompt and run configs from CLI args (shared across all models)
-    prompt_config = PromptConfig(
-        strategy=PromptStrategy(args.prompt_strategy),
-        system_prompt=args.system_prompt,
-    )
-    run_config = RunConfig(
-        num_runs=args.num_runs,
-        aggregate_method=args.aggregate,
-    )
-
-    # Run benchmark for each model
-    if args.parallel is not None and len(models_to_run) > 1:
-        # Parallel execution with progress tracking
-        from multiprocessing import Manager
-        import threading
-
-        max_workers = args.parallel if args.parallel > 0 else len(models_to_run)
-        print(f"\nRunning {len(models_to_run)} models in parallel (max workers: {max_workers})...")
-        print(f"Strategy: {args.prompt_strategy}, System prompt: {args.system_prompt}")
-        if args.num_runs > 1:
-            print(f"Runs per task: {args.num_runs}, Aggregate: {args.aggregate}")
-
-        stop_progress = threading.Event()
-
-        def progress_monitor(queue):
-            """Monitor progress queue and update display."""
-            while not stop_progress.is_set():
-                try:
-                    # Non-blocking get with timeout
-                    msg = queue.get(timeout=0.5)
-                    if msg is None:
-                        break
-                    name, completed, total, passed, status = msg
-                    # Print progress update for each task completion
-                    if status in ("PASS", "FAIL", "ERROR"):
-                        pass_rate = passed / completed * 100 if completed > 0 else 0
-                        print(f"  [{name}] {completed}/{total} - {passed} passed ({pass_rate:.0f}%) - {status}", flush=True)
-                    elif status == "STARTED":
-                        print(f"  [{name}] Started ({total} tasks)", flush=True)
-                except Exception:
-                    # Queue.get timeout or other error
-                    pass
-
-        # Create multiprocessing manager and queue
-        manager = Manager()
-        progress_queue = manager.Queue()
-
-        # Start progress monitor thread
-        monitor_thread = threading.Thread(target=progress_monitor, args=(progress_queue,), daemon=True)
-        monitor_thread.start()
-
-        completed_results = []
-        with ProcessPoolExecutor(max_workers=max_workers) as executor:
-            futures = {
-                executor.submit(
-                    run_single_model_benchmark,
-                    model_name,
-                    models[model_name],
-                    Path(args.dataset),
-                    output_dir,
-                    args.categories,
-                    args.task_ids,
-                    not args.quiet,
-                    progress_queue,
-                    prompt_config,
-                    run_config,
-                ): model_name
-                for model_name in models_to_run
-            }
-
-            for future in as_completed(futures):
-                model_name = futures[future]
-                try:
-                    name, output_file, pass_rate = future.result()
-                    completed_results.append((name, output_file, pass_rate))
-                    print(f"\n[{name}] COMPLETED: {pass_rate:.1%} -> {output_file}")
-                except Exception as e:
-                    print(f"\n[{model_name}] FAILED: {e}", file=sys.stderr)
-
-        # Stop progress monitor
-        stop_progress.set()
-        progress_queue.put(None)
-        monitor_thread.join(timeout=1.0)
-
-        # Print summary
-        print(f"\n{'='*60}")
-        print("Parallel Benchmark Summary")
-        print(f"{'='*60}")
-        for name, output_file, pass_rate in sorted(completed_results, key=lambda x: -x[2]):
-            print(f"  {name}: {pass_rate:.1%}")
-    else:
-        # Sequential execution
-        for model_name in models_to_run:
-            model_config = models[model_name]
-
-            config = BenchmarkConfig(
-                model=model_config,
-                dataset_path=Path(args.dataset),
-                output_dir=output_dir,
-                categories=args.categories,
-                task_ids=args.task_ids,
-                verbose=not args.quiet,
-                prompt=prompt_config,
-                runs=run_config,
+        unknown = [name for name in args.model if name not in models]
+        if unknown:
+            parser.error(
+                f"Unknown model(s): {', '.join(unknown)}. Available: {', '.join(sorted(models))}"
             )
+        models_to_run = list(dict.fromkeys(args.model))
+    else:
+        parser.error("--model or --all is required")
 
-            runner = BenchmarkRunner(config=config)
-            print(f"\nRunning benchmark with {model_name} ({model_config.model_id})...")
-            print(f"Tasks: {len(runner.tasks)}")
-            print(f"Strategy: {args.prompt_strategy}, System prompt: {args.system_prompt}")
-            if args.num_runs > 1:
-                print(f"Runs per task: {args.num_runs}, Aggregate: {args.aggregate}")
+    if not models_to_run:
+        parser.error("No models selected after discovery and exclusions")
+    selected = [models[name] for name in models_to_run]
+    if (endpoint or args.load_timeout) and any(
+        c.provider != ProviderType.LITELLM for c in selected
+    ):
+        parser.error("LiteLLM endpoint options require LiteLLM models (--config or --discover)")
+    try:
+        for name in models_to_run:
+            model = models[name]
+            base_url = model.base_url
+            if model.provider == ProviderType.LITELLM:
+                base_url = normalize_base_url(endpoint or base_url or default_litellm_base_url())
+            models[name] = replace(
+                model, base_url=base_url,
+                timeout=args.timeout if args.timeout is not None else model.timeout,
+                max_tokens=args.max_tokens if args.max_tokens is not None else model.max_tokens,
+            )
+    except ValueError as error:
+        parser.error(str(error))
+    try:
+        instructions = load_instructions(args.instructions) if args.instructions else None
+    except ValueError as error:
+        parser.error(str(error))
+    variants = build_variants(
+        temperatures=args.temperature,
+        reasoning_efforts=args.reasoning_effort,
+        instructions=instructions,
+        system_prompts=args.system_prompt,
+    )
 
-            results = runner.run(debug=args.debug)
+    if args.ablation and (len(variants) != 1 or args.concurrency != 1):
+        parser.error("--ablation cannot be combined with variant sweeps or --concurrency")
+    local = any(c.provider in {ProviderType.LITELLM, ProviderType.VLLM} for c in selected)
+    if args.parallel is not None and (
+        local or args.parallel < 0 or args.temperature or args.reasoning_effort or instructions
+        or args.concurrency != 1 or len(variants) > 1 or args.discover or args.dry_run
+        or args.max_tokens is not None or args.timeout is not None or len(args.model or []) > 1
+    ):
+        parser.error("--parallel is for hosted runs only; use --concurrency for local variants")
 
-            output_file = output_dir / f"{model_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-            results.save(output_file)
+    dataset = Path(args.dataset)
+    try:
+        tasks = load_tasks(dataset, args.task_ids, args.categories)
+    except (OSError, ValueError, KeyError) as error:
+        parser.error(f"Cannot load dataset {dataset}: {error}")
+    if not tasks:
+        parser.error("No dataset tasks match the supplied filters")
+    output_dir = Path(args.output)
+    if not args.dry_run:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    run_config = RunConfig(
+        num_runs=args.num_runs, aggregate_method=args.aggregate,
+        vary_temperature=args.temperature is None,
+    )
+    if args.parallel is not None:
+        if args.ablation:
+            run_ablation_study(models_to_run, models, args, output_dir)
+            return
+        prompt = PromptConfig(
+            PromptStrategy(args.prompt_strategy), (args.system_prompt or ["default"])[0]
+        )
+        with ProcessPoolExecutor(max_workers=args.parallel or len(selected)) as executor:
+            futures = [
+                executor.submit(
+                    run_single_model_benchmark, name, models[name], dataset, output_dir,
+                    args.categories, args.task_ids, not args.quiet, None, prompt, run_config,
+                )
+                for name in models_to_run
+            ]
+            for future in as_completed(futures):
+                name, output, rate = future.result()
+                print(f"{name}: {rate:.1%} -> {output}")
+        return
 
-            print(f"\nResults saved to: {output_file}")
-            print(f"Pass rate: {results.pass_rate:.1%} ({results.passed_tasks}/{results.completed_tasks})")
+    if args.ablation:
+        configs = [
+            item for item in ABLATION_CONFIGS
+            if not args.ablation_strategies or item[0] in args.ablation_strategies
+        ]
+        jobs = [
+            (replace(variants[0], system_prompt=system), strategy, desc)
+            for strategy, system, desc in configs
+        ]
+    else:
+        jobs = [(variant, args.prompt_strategy, "") for variant in variants]
+
+    if args.dry_run:
+        warmups = sum(c.provider == ProviderType.LITELLM for c in selected)
+        print(f"Models (sequential): {', '.join(models_to_run)}")
+        print(
+            f"Variants per model: {len(jobs)}; "
+            f"concurrency within a model: {args.concurrency}"
+        )
+        print(f"Tasks per variant: {len(tasks)}; warm-up requests: {warmups}")
+        planned = len(jobs) * len(tasks) * args.num_runs * len(selected) + warmups
+        print(f"Planned API requests: {planned}")
+        for name in models_to_run:
+            model = models[name]
+            target = f" base_url={model.base_url}" if model.provider == ProviderType.LITELLM else ""
+            print(f"  {name}: {model.provider.value}/{model.model_id}{target}")
+            for variant, strategy, _ in jobs:
+                effective_model, effective_prompt = apply_variant(model, PromptConfig(), variant)
+                print(
+                    f"    {variant.label or 'default'}: temperature={effective_model.temperature}, "
+                    f"reasoning_effort={effective_model.reasoning_effort}, "
+                    f"system_prompt={effective_prompt.system_prompt}, strategy={strategy}"
+                )
+        return
+
+    failures: dict[str, str] = {}
+    summary: list[tuple[str, str, float, Path]] = []
+    ablation_rows = []
+    for model_name in models_to_run:
+        model_config = models[model_name]
+        print(f"\n=== Model {model_name} ({model_config.model_id}) ===", flush=True)
+        warmup_ms = None
+        if model_config.provider == ProviderType.LITELLM:
+            try:
+                warmup_config = replace(
+                    model_config,
+                    max_tokens=1,
+                    reasoning_effort=None,
+                    timeout=args.load_timeout or 900,
+                )
+                warmup = create_provider(warmup_config).generate("Reply with OK only.")
+                if warmup.error:
+                    raise RuntimeError(warmup.error)
+                warmup_ms = warmup.latency_ms
+                print(f"Model ready (warm-up {warmup_ms / 1000:.1f}s)", flush=True)
+            except (RuntimeError, ValueError, OSError, ImportError) as error:
+                failures[model_name] = f"Warm-up failed: {error}"
+                print(f"{model_name}: {failures[model_name]}", file=sys.stderr, flush=True)
+                continue
+        model_results = []
+        with ThreadPoolExecutor(max_workers=min(args.concurrency, len(jobs))) as executor:
+            pending = {}
+            for variant, strategy, description in jobs:
+                model, prompt = apply_variant(
+                    model_config, PromptConfig(strategy=PromptStrategy(strategy)), variant,
+                )
+                label = f"{strategy}_{variant.label}" if args.ablation else variant.label
+                config = BenchmarkConfig(
+                    model=model, prompt=prompt, dataset_path=dataset, output_dir=output_dir,
+                    categories=args.categories, task_ids=args.task_ids, verbose=not args.quiet,
+                    variant_label=label, runs=replace(
+                        run_config, vary_temperature=run_config.vary_temperature
+                        and model.provider != ProviderType.LITELLM,
+                    ),
+                )
+                future = executor.submit(
+                    _run_variant, model_name, config, variant, warmup_ms, args.debug
+                )
+                pending[future] = label, prompt, description
+            for future in as_completed(pending):
+                label, prompt, desc = pending[future]
+                try:
+                    results, output = future.result()
+                except (RuntimeError, ValueError, OSError, ImportError) as error:
+                    name = f"{model_name} [{label or 'default'}]"
+                    failures[name] = str(error)
+                    print(f"{name}: FAILED: {error}", file=sys.stderr, flush=True)
+                    continue
+                summary.append((model_name, label or "default", results.pass_rate, output))
+                if args.ablation:
+                    model_results.append({
+                        "strategy": prompt.strategy.value, "system_prompt": prompt.system_prompt,
+                        "description": desc, "pass_rate": results.pass_rate,
+                        "passed": results.passed_tasks, "total": results.completed_tasks,
+                        "output_file": str(output),
+                    })
+        if args.ablation:
+            ablation_rows.append({
+                "model": model_name, "model_id": model_config.model_id, "results": model_results,
+            })
+
+    print("\nBenchmark summary")
+    for model_name, label, pass_rate, output_file in summary:
+        print(f"  {model_name} [{label}]: {pass_rate:.1%} -> {output_file}")
+    if args.ablation:
+        path = output_dir / f"ablation_summary_{datetime.now():%Y%m%d_%H%M%S_%f}.json"
+        with path.open("w", encoding="utf-8") as stream:
+            json.dump({
+                "models": models_to_run, "results": ablation_rows,
+                "configurations": [
+                    {"strategy": s, "system_prompt": p, "description": d} for s, p, d in configs
+                ],
+            }, stream, indent=2)
+        print(f"Ablation summary saved to: {path}")
+    if failures:
+        print("Failed models/variants:")
+        for model_name, error in failures.items():
+            print(f"  {model_name}: {error}")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,8 @@ Benchmark harness that evaluates LLMs on 350 Qiskit-translated Quantum Katas tas
   - [config.py](benchmark/config.py) — `ModelConfig`, `ProviderType`, `PromptStrategy`, `SYSTEM_PROMPTS`, JSON model loading
   - [models.py](benchmark/models.py) — provider clients (anthropic / openai / google / litellm / vllm / qiskit_assistant)
   - [runner.py](benchmark/runner.py) — `BenchmarkRunner`, ablation orchestration, `qk-benchmark` CLI (`main()`)
+  - [variants.py](benchmark/variants.py) — per-model setting sweeps and instruction-file injection
+  - [endpoints.py](benchmark/endpoints.py) — LiteLLM URL normalization and model discovery
   - [evaluator.py](benchmark/evaluator.py) — code extraction + test execution with a timeout
   - [isolation.py](benchmark/isolation.py) — isolated grader: the candidate runs in its own process and never sees the test or decides the verdict. Don't move the candidate back into the test's process (see issue #6)
   - [reporter.py](benchmark/reporter.py) — `qk-compare` CLI, Wilson CIs, markdown reports
@@ -36,7 +38,9 @@ uv run qk-benchmark --list-models                    # list models from models.j
 uv run qk-benchmark --model claude-sonnet-4.6       # full 350-task run
 uv run qk-benchmark --model X --task-ids BasicGates/1.1  # single task (fast iteration)
 uv run qk-benchmark --model X --ablation --num-runs 3    # 7-config ablation x 3 runs
-uv run qk-benchmark --all --parallel 4              # all configured models in parallel
+uv run qk-benchmark --all                            # all configured models sequentially
+uv run qk-benchmark --config models.spark.json --all # local Spark models (strictly sequential)
+uv run qk-benchmark --config models.spark.json --all --dry-run
 uv run qk-compare                                    # compare existing results/
 ```
 
@@ -54,6 +58,9 @@ Dataset validation: skill `/validate-dataset` (runs every canonical solution aga
 
 - **Provider selection** is keyed by `ProviderType` enum in [config.py](benchmark/config.py). Adding a provider means: enum entry + client in [models.py](benchmark/models.py) + env-var mapping in `ModelConfig.__post_init__`.
 - **OpenAI-compatible base URLs must end in `/v1`** (vLLM, LiteLLM, Azure-compatible endpoints).
+- Spark local-model runs use `models.spark.json`; the exclusive llama-swap groups require models to run one after another. `--concurrency` is only for variants of the current model. Avoid `--parallel`.
+- Optional OpenAI-compatible settings (`reasoning_effort`, `timeout`, `extra_body`) are sent only when configured. The `Provider.supported_settings` set is used to report settings ignored by a provider.
+- Prompt instructions from `--instructions` are appended to the system prompt. Result JSON records the active variant settings and the instruction file's SHA-256; variant suffixes distinguish result and checkpoint files.
 - **Custom `headers` in model config**: values are env-var *names*, resolved at request time (see README "Custom Headers").
 - **Aggregation** (`--aggregate`): `majority` (default, >50%), `any` (pass@k), `all` (strict).
 - **Temperatures** per model live in `models.json`; some reasoning models require `temperature=1.0` — don't silently normalize.

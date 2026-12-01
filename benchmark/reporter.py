@@ -266,6 +266,11 @@ class BenchmarkReport:
     prompt_strategy: Optional[str] = None
     system_prompt: Optional[str] = None
     num_runs: int = 1
+    variant: Optional[str] = None
+
+    @property
+    def display_name(self) -> str:
+        return f"{self.model_id} [{self.variant}]" if self.variant else self.model_id
 
 
 def load_results(path: Path) -> dict:
@@ -351,6 +356,7 @@ def generate_report(results: dict, include_stats: bool = True) -> BenchmarkRepor
     # Calculate overall statistical metrics
     overall_stats = StatisticalMetrics.from_pass_counts(passed, total) if include_stats else None
 
+    run_settings = results.get("run_settings") or {}
     return BenchmarkReport(
         model_id=results.get("model_id", "unknown"),
         provider=results.get("provider", "unknown"),
@@ -364,6 +370,7 @@ def generate_report(results: dict, include_stats: bool = True) -> BenchmarkRepor
         total_input_tokens=total_input_tokens,
         total_output_tokens=total_output_tokens,
         error_breakdown=dict(error_breakdown),
+        variant=run_settings.get("variant"),
         stats=overall_stats,
     )
 
@@ -376,13 +383,13 @@ def format_markdown_report(report: BenchmarkReport, include_ci: bool = True) -> 
         include_ci: Whether to include confidence intervals (default: True)
     """
     lines = [
-        f"# Benchmark Report: {report.model_id}",
+        f"# Benchmark Report: {report.display_name}",
         "",
         "## Summary",
         "",
         f"| Metric | Value |",
         f"|--------|-------|",
-        f"| Model | {report.model_id} |",
+        f"| Model | {report.display_name} |",
         f"| Provider | {report.provider} |",
         f"| Total Tasks | {report.total_tasks} |",
         f"| Passed | {report.passed} |",
@@ -503,12 +510,12 @@ def compare_reports(
         if include_ci and report.stats:
             ci_str = f"[{report.stats.ci_lower:.1%}, {report.stats.ci_upper:.1%}]"
             lines.append(
-                f"| {report.model_id} | {report.pass_rate:.1%} | {ci_str} | {report.passed} | "
+                f"| {report.display_name} | {report.pass_rate:.1%} | {ci_str} | {report.passed} | "
                 f"{report.failed} | {report.errors} | {report.avg_latency_ms:.0f}ms |"
             )
         else:
             lines.append(
-                f"| {report.model_id} | {report.pass_rate:.1%} | {report.passed} | "
+                f"| {report.display_name} | {report.pass_rate:.1%} | {report.passed} | "
                 f"{report.failed} | {report.errors} | {report.avg_latency_ms:.0f}ms |"
             )
 
@@ -528,8 +535,8 @@ def compare_reports(
         # Header row with model names
         header = "| Category |"
         separator = "|----------|"
-        for report in sorted(reports, key=lambda r: r.model_id):
-            header += f" {report.model_id} |"
+        for report in sorted(reports, key=lambda r: r.display_name):
+            header += f" {report.display_name} |"
             separator += "------------|"
 
         lines.append(header)
@@ -538,7 +545,7 @@ def compare_reports(
         # Data rows
         for cat_name in sorted(all_categories):
             row = f"| {cat_name} |"
-            for report in sorted(reports, key=lambda r: r.model_id):
+            for report in sorted(reports, key=lambda r: r.display_name):
                 cat_stats = next((c for c in report.categories if c.name == cat_name), None)
                 if cat_stats:
                     row += f" {cat_stats.pass_rate:.0%} ({cat_stats.passed}/{cat_stats.total}) |"
@@ -595,9 +602,11 @@ def format_statistical_comparison(
         if report.stats:
             se = report.stats.std / math.sqrt(report.stats.n_samples) if report.stats.n_samples > 0 else 0
             ci_str = f"[{report.stats.ci_lower:.1%}, {report.stats.ci_upper:.1%}]"
-            lines.append(f"| {report.model_id} | {report.pass_rate:.1%} | {ci_str} | {se:.3f} |")
+            lines.append(
+                f"| {report.display_name} | {report.pass_rate:.1%} | {ci_str} | {se:.3f} |"
+            )
         else:
-            lines.append(f"| {report.model_id} | {report.pass_rate:.1%} | - | - |")
+            lines.append(f"| {report.display_name} | {report.pass_rate:.1%} | - | - |")
 
     # Add note about confidence intervals
     lines.extend([
@@ -616,7 +625,7 @@ def format_statistical_comparison(
         ])
 
         # Create comparison matrix
-        model_ids = [r.model_id for r in sorted(reports, key=lambda r: -r.pass_rate)]
+        model_ids = [r.display_name for r in sorted(reports, key=lambda r: -r.pass_rate)]
         lines.append("| vs | " + " | ".join(model_ids[1:]) + " |")
         lines.append("|" + "---|" * len(model_ids))
 
@@ -643,7 +652,7 @@ def print_summary(results: dict):
     """Print a quick summary to console."""
     report = generate_report(results)
     print(f"\n{'='*60}")
-    print(f"Model: {report.model_id}")
+    print(f"Model: {report.display_name}")
     print(f"Pass Rate: {report.pass_rate:.1%} ({report.passed}/{report.total_tasks})")
     print(f"Avg Latency: {report.avg_latency_ms:.0f}ms")
     print(f"{'='*60}")
@@ -697,7 +706,7 @@ def main():
             for path, data in all_results:
                 report = generate_report(data)
                 print(f"  {path.name}")
-                print(f"    Model: {report.model_id}")
+                print(f"    Model: {report.display_name}")
                 print(f"    Pass Rate: {report.pass_rate:.1%} ({report.passed}/{report.total_tasks})")
                 print()
         sys.exit(0)

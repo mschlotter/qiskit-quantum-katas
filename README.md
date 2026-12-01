@@ -99,6 +99,74 @@ Models can be configured in `models.json` at the project root. The CLI loads thi
 
 Supported providers: `anthropic`, `openai`, `google`, `vllm`, `litellm`, `qiskit_assistant`
 
+### Local models through LiteLLM (DGX Spark)
+
+The Spark model registry is separate from the default hosted-model registry. It contains
+the seven benchmark targets configured in `llm-stack/spark/litellm.yaml`:
+
+```bash
+uv run qk-benchmark --config models.spark.json --list-models
+uv run qk-benchmark --config models.spark.json --all --dry-run
+uv run qk-benchmark --config models.spark.json --all
+```
+
+Set `LITELLM_API_KEY` in your environment or `.env` to a key accepted by your proxy.
+The benchmark uses `LITELLM_BASE_URL`, falling back to `http://localhost:4000/v1`.
+To override it, specify the LiteLLM **control host**, not a llama-swap worker:
+
+```bash
+uv run qk-benchmark --config models.spark.json --all --host 10.100.8.1
+# Or provide an explicit URL, including its /v1 path:
+uv run qk-benchmark --config models.spark.json --all --base-url http://10.100.8.1:4000/v1
+```
+
+Spark models run one after another because the llama-swap groups are exclusive.
+`--discover` alone uses only routes advertised by the proxy. With an explicit
+LiteLLM registry it adds routes without overriding configured model settings.
+Discovery skips the `extract` alias; `--exclude` skips additional routes:
+
+```bash
+uv run qk-benchmark --config models.spark.json --discover --all --dry-run
+```
+
+The [Spark registry](models.spark.json) requests temperature `0.6`, reasoning effort
+`medium`, and up to `16384` output tokens per model. The same defaults apply to
+discovered models without an entry. CLI values override the defaults on every
+repetition. The example below tests each temperature and reasoning level both with
+and without the supplied Markdown file:
+
+```bash
+uv run qk-benchmark --config models.spark.json --model qwen3.8-flash-next \
+  --temperature 0.2 0.6 --reasoning-effort low medium xhigh \
+  --instructions AGENTS.md none --concurrency 2
+```
+
+Reasoning levels depend on the route. `qwen3.8-flash-next` reports `low`, `medium`,
+and `xhigh` as its reasoning levels and rejects `high`. The benchmark sends the
+requested value unchanged; omitting `--reasoning-effort` with the Spark registry
+still requests `medium`, not the backend's own default.
+
+`--concurrency` applies only to variants of the current model (default `1`); it never
+runs two models at the same time. `--instructions` appends Markdown instructions to
+the system prompt with a labelled separator. Use `none` as one sweep value for the
+baseline without injected instructions. Every result records its effective settings
+and instruction-file SHA-256, and variant names keep result/checkpoint files apart.
+`--dry-run` counts generation requests before retries, including one warm-up per
+LiteLLM model. It sends no completions (`--discover` still lists routes). To try
+one task before a sweep:
+
+```bash
+uv run qk-benchmark --config models.spark.json --model qwen3.8-flash-next \
+  --task-ids BasicGates/1.1 --host 10.100.8.1
+```
+
+`--load-timeout` controls how long the client waits for warm-up (default 900
+seconds); `--timeout` applies to benchmark requests. Neither overrides the proxy's
+own timeout. If a backend rejects a generation setting, the variant fails and the
+batch continues, returning a nonzero exit status. An incorrect kata answer is
+scored normally. A successful request alone doesn't prove the backend honored the
+reasoning effort; reasoning-token counts in result JSON are `null` if not reported.
+
 ### Custom Headers
 
 Some endpoints require custom HTTP headers for authentication. Header values can reference environment variables:
@@ -199,7 +267,10 @@ uv run qk-benchmark --model claude-sonnet-4.6 --quiet
 uv run qk-benchmark --model claude-sonnet-4.6 -q -d
 ```
 
-### Parallel Execution
+### Parallel Execution (hosted models only)
+
+For local LiteLLM or vLLM routes, `--parallel` is rejected. Use `--concurrency`
+to compare settings for **one** model at a time instead.
 
 ```bash
 # Run all models in parallel

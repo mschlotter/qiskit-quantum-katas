@@ -73,10 +73,14 @@ Add a registry file such as `models.my-server.json`:
     "provider": "local",
     "model_id": "model-name-from-server",
     "temperature": 0.2,
-    "max_tokens": 8192
+    "max_tokens": 8192,
+    "concurrency": 4
   }
 }
 ```
+
+`concurrency` is optional (default `1`); see
+[Parallel requests](#parallel-requests).
 
 Set `LOCAL_BASE_URL` to that server.
 For example, use `http://localhost:8080/v1` for llama.cpp or
@@ -134,7 +138,7 @@ option list. The most-used benchmark options have short forms:
 | `-t` / `--temperature T...` | Sweep temperature values |
 | `-r` / `--reasoning-effort LEVEL...` | Sweep reasoning effort values |
 | `-i` / `--instructions FILE...` | Inject Markdown; use `none` for baseline |
-| `-x` / `--concurrency N` | Run variants concurrently for the current model |
+| `-x` / `--concurrency N` | Max parallel requests per model |
 | `-o` / `--output DIR` | Choose the benchmark output directory |
 | `-q` / `--quiet` | Hide per-task progress |
 | `-d` / `--debug` | Show raw generated responses for failed tasks |
@@ -184,11 +188,27 @@ uv run qk-benchmark --config models.spark.json --model qwen3.8-flash-next \
   --concurrency 2 --output results/spark-smoke
 ```
 
-`--concurrency` runs settings variants of the same model concurrently; it never
-runs two local models at once.
+`--concurrency 2` allows two requests to that model at once.
 `--dry-run` previews variants and request counts without sending completions.
 A local model receives one warm-up request before its variants.
 `--load-timeout` controls how long the client waits for that warm-up.
+
+### Parallel requests
+
+By default each model gets one request at a time.
+Raise this with `"concurrency": N` in the model's registry entry or with
+`--concurrency N` (`-x N`) for one run; the CLI value wins.
+The limit is shared by all tasks and variants of the same model.
+Models still run one after another, so local models never compete for memory.
+Results are written in dataset order regardless of completion order.
+
+Parallel requests help only if the server processes them in parallel.
+vLLM batches requests automatically.
+llama.cpp needs as many slots as requests, e.g. `llama-server -np 4`.
+LiteLLM forwards requests, so the backend behind the route decides.
+Waiting requests count against `--timeout`; raise it when the server queues.
+If a local request fails, queued tasks of that variant are cancelled and a
+checkpoint is written.
 
 ## Results
 

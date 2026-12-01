@@ -35,6 +35,7 @@ class ModelConfig:
     reasoning_effort: Optional[str] = None
     timeout: Optional[float] = None  # per-request timeout in seconds
     extra_body: Optional[dict] = None  # extra request-body fields, e.g. chat_template_kwargs
+    concurrency: int = 1  # max in-flight tasks for this model; overridden by --concurrency
 
     def __post_init__(self):
         """Validate reasoning effort and load the API key from the environment if not provided."""
@@ -46,6 +47,12 @@ class ModelConfig:
                 f"Invalid reasoning_effort '{self.reasoning_effort}'. "
                 f"Valid: {list(REASONING_EFFORTS)}"
             )
+        if (
+            isinstance(self.concurrency, bool)
+            or not isinstance(self.concurrency, int)
+            or self.concurrency < 1
+        ):
+            raise ValueError("concurrency must be an integer of at least 1")
         if self.extra_body is not None:
             reserved = {"model", "temperature", "reasoning_effort", "max_tokens", "messages"}
             if not isinstance(self.extra_body, dict) or reserved.intersection(self.extra_body):
@@ -199,6 +206,7 @@ def model_config_from_dict(data: dict) -> ModelConfig:
         reasoning_effort=data.get("reasoning_effort"),
         timeout=data.get("timeout"),
         extra_body=data.get("extra_body"),
+        concurrency=data.get("concurrency", 1),
     )
 
 

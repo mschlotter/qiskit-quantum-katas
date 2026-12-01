@@ -270,6 +270,73 @@ def test_spark_wire_requests_grading_and_model_boundaries(
         assert settings["variant"] in generate_report(result).display_name
 
 
+def _concurrency_run(monkeypatch, tmp_path, registry_entry, extra_args, handle):
+    dataset = ROOT / "dataset/qiskit_quantumkatas.jsonl"
+    with dataset.open(encoding="utf-8") as data:
+        tasks = [json.loads(line) for line, _ in zip(data, range(3))]
+    registry = tmp_path / "models.test.json"
+    registry.write_text(json.dumps({"m": {"provider": "local", "model_id": "m", **registry_entry}}))
+    mock_completions(monkeypatch, lambda request: handle(json.loads(request.content), tasks))
+    monkeypatch.setattr(sys, "argv", [
+        "qk-benchmark", "-c", str(registry), "-m", "m", "--dataset", str(dataset),
+        "--task-ids", *(task["task_id"] for task in tasks), "-o", str(tmp_path / "out"),
+        "--quiet", "--host", "192.0.2.1", *extra_args,
+    ])
+    runner.main()
+    return tasks
+
+
+def test_model_concurrency_parallelizes_tasks_under_shared_cap(monkeypatch, tmp_path):
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0, "seen": 0}
+    rendezvous = threading.Barrier(3)
+
+    def handle(body, tasks):
+        if body["max_tokens"] == 1:
+            return completion(body, "OK")
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            state["seen"] += 1
+            first_wave = state["seen"] <= 3
+        if first_wave:
+            rendezvous.wait(timeout=10)  # only reachable if three tasks are in flight
+        with lock:
+            state["active"] -= 1
+        prompt = body["messages"][-1]["content"]
+        task = next(task for task in tasks if task["prompt"] == prompt)
+        return completion(body, task["canonical_solution"])
+
+    # Registry concurrency (3) applies without -x; two variants share the same cap.
+    tasks = _concurrency_run(
+        monkeypatch, tmp_path, {"concurrency": 3}, ["-t", "0.1", "0.2"], handle
+    )
+
+    assert state == {"active": 0, "peak": 3, "seen": 6}
+    results = [json.loads(path.read_text()) for path in (tmp_path / "out").glob("m__*.json")]
+    assert len(results) == 2
+    for result in results:
+        assert result["passed_tasks"] == 3 and result["run_settings"]["concurrency"] == 3
+        assert [r["task_id"] for r in result["results"]] == [t["task_id"] for t in tasks]
+
+
+def test_cli_concurrency_overrides_registry_and_stops_on_error(monkeypatch, tmp_path, capsys):
+    calls = []
+
+    def handle(body, tasks):
+        if body["max_tokens"] == 1:
+            return completion(body, "OK")
+        calls.append(body)
+        return httpx.Response(400, json={"error": {"message": "bad effort"}})
+
+    with pytest.raises(SystemExit):
+        _concurrency_run(monkeypatch, tmp_path, {"concurrency": 3}, ["-x", "1"], handle)
+
+    assert len(calls) == 1  # -x 1 wins over the registry; pending tasks are cancelled
+    assert "generation failed" in capsys.readouterr().err
+    assert [p.name for p in (tmp_path / "out").glob("*.json")] == ["checkpoint_m.json"]
+
+
 def test_result_names_preserve_existing_files_on_same_second(monkeypatch, tmp_path):
     class Clock:
         now_value = datetime(2026, 12, 1, 12, 0, 0)
@@ -402,7 +469,7 @@ def test_benchmark_short_options(monkeypatch, capsys, tmp_path):
     runner.main()
 
     text = capsys.readouterr().out
-    assert "concurrency within a model: 2" in text
+    assert "concurrency=2" in text
     assert "temperature=0.3, reasoning_effort=medium" in text
 
 

@@ -5,6 +5,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, replace
@@ -220,6 +221,17 @@ class BenchmarkRunner:
         self.tasks = load_tasks(
             self.config.dataset_path, self.config.task_ids, self.config.categories
         )
+        self._providers = {self.model_config.temperature: self.provider}
+        self._providers_lock = threading.Lock()
+
+    def _provider_for(self, temperature: float) -> Provider:
+        """Return a provider for one temperature without mutating shared configuration."""
+        with self._providers_lock:
+            if temperature not in self._providers:
+                self._providers[temperature] = create_provider(
+                    replace(self.model_config, temperature=temperature)
+                )
+            return self._providers[temperature]
 
     def _prepare_prompt(self, task: Task) -> tuple[str, str]:
         """Prepare the prompt and system prompt for a task.
@@ -250,21 +262,16 @@ class BenchmarkRunner:
         """Run a single task and return generation and evaluation results."""
         task_prompt, system_prompt = self._prepare_prompt(task)
 
-        # Adjust temperature for multiple runs
-        original_temp = self.model_config.temperature
+        temperature = self.model_config.temperature
         if self.config.runs.num_runs > 1 and run_idx > 0 and self.config.runs.vary_temperature:
             # Use slightly different temperatures for variance
             temps = self.config.runs.temperatures
             if len(temps) > 1:
-                self.model_config.temperature = temps[run_idx % len(temps)]
+                temperature = temps[run_idx % len(temps)]
             else:
-                # Add small variance for multiple runs
-                self.model_config.temperature = min(0.3, 0.1 * run_idx)
+                temperature = min(0.3, 0.1 * run_idx)
 
-        try:
-            generation = self.provider.generate(task_prompt, system_prompt)
-        finally:
-            self.model_config.temperature = original_temp
+        generation = self._provider_for(temperature).generate(task_prompt, system_prompt)
 
         if generation.error:
             evaluation = EvaluationResult(
@@ -291,14 +298,19 @@ class BenchmarkRunner:
         debug: bool = False,
         run_settings: Optional[dict] = None,
         stop_on_generation_error: bool = False,
+        concurrency: int = 1,
+        limiter: Optional[threading.Semaphore] = None,
     ) -> BenchmarkResults:
         """Run the benchmark on all tasks.
 
         Args:
             verbose: Print progress to stdout
-            progress_callback: Called after each task with (model_name, completed, total, passed, status)
+            progress_callback: Called after each finished task with
+                (model_name, completed, total, passed, status, task_id)
             model_name: Model name for progress reporting (defaults to model_id)
             debug: Print raw model responses for failed tasks
+            concurrency: Maximum tasks of this run in flight at once
+            limiter: Optional semaphore shared with other runs of the same model
         """
         verbose = verbose if verbose is not None else self.config.verbose
         model_name = model_name or self.model_config.model_id
@@ -329,108 +341,143 @@ class BenchmarkRunner:
             checkpoint_id += "__" + _safe_filename(self.config.variant_label)
         checkpoint_path = self.config.output_dir / f"checkpoint_{checkpoint_id}.json"
 
-        for i, task in enumerate(self.tasks):
-            if verbose:
-                print(f"[{i+1}/{len(self.tasks)}] {task.task_id}...", end=" ", flush=True)
+        cancelled = threading.Event()
 
-            # Run task (potentially multiple times)
+        def run_task(task: Task) -> list[tuple[GenerationResult, EvaluationResult]]:
             all_runs = []
             for run_idx in range(num_runs):
-                generation, evaluation = self._run_single_task(task, run_idx)
-                if generation.error and stop_on_generation_error:
-                    results.save(checkpoint_path)
-                    raise RuntimeError(f"{task.task_id}: generation failed: {generation.error}")
-                all_runs.append((generation, evaluation))
-
-            # Aggregate results from multiple runs
-            if num_runs > 1:
-                passed_runs = sum(1 for _, ev in all_runs if ev.passed)
-                aggregate = self.config.runs.aggregate_method
-
-                if aggregate == "majority":
-                    final_passed = passed_runs > num_runs // 2
-                elif aggregate == "any":
-                    final_passed = passed_runs > 0
-                elif aggregate == "all":
-                    final_passed = passed_runs == num_runs
+                if cancelled.is_set():
+                    break
+                if limiter:
+                    with limiter:
+                        all_runs.append(self._run_single_task(task, run_idx))
                 else:
-                    final_passed = all_runs[0][1].passed
+                    all_runs.append(self._run_single_task(task, run_idx))
+                if all_runs[-1][0].error and stop_on_generation_error:
+                    cancelled.set()
+                    break
+            return all_runs
 
-                # Use the first passing run, or the first run if none passed
-                best_idx = next((i for i, (_, ev) in enumerate(all_runs) if ev.passed), 0)
-                generation, evaluation = all_runs[best_idx]
+        order = {task.task_id: index for index, task in enumerate(self.tasks)}
+        executor = ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(self.tasks))))
+        try:
+            futures = {executor.submit(run_task, task): task for task in self.tasks}
+            for future in as_completed(futures):
+                task = futures[future]
+                all_runs = future.result()
+                failure = next((g.error for g, _ in all_runs if g.error), None)
+                if stop_on_generation_error and failure:
+                    for pending in futures:
+                        pending.cancel()
+                    executor.shutdown(wait=True)
+                    results.results.sort(key=lambda r: order[r.task_id])
+                    results.save(checkpoint_path)
+                    raise RuntimeError(f"{task.task_id}: generation failed: {failure}")
+                if len(all_runs) < num_runs:
+                    continue  # interrupted by another task's generation error
+                self._record(results, task, all_runs, verbose, debug, progress_callback, model_name)
+                if results.completed_tasks % self.config.checkpoint_interval == 0:
+                    results.results.sort(key=lambda r: order[r.task_id])
+                    results.save(checkpoint_path)
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
 
-                # Override passed status based on aggregation
-                if final_passed != evaluation.passed:
-                    evaluation = EvaluationResult(
-                        passed=final_passed,
-                        syntax_valid=evaluation.syntax_valid,
-                        test_passed=final_passed,
-                        error_message=evaluation.error_message,
-                        error_type=evaluation.error_type,
-                        stdout=evaluation.stdout,
-                    )
-            else:
-                generation, evaluation = all_runs[0]
-
-            task_result = TaskResult(
-                task_id=task.task_id,
-                category=task.category,
-                entry_point=task.entry_point,
-                generation=generation,
-                evaluation=evaluation,
-            )
-            results.results.append(task_result)
-            results.completed_tasks += 1
-
-            if evaluation.passed:
-                results.passed_tasks += 1
-                status = "PASS"
-                if verbose:
-                    print("PASS")
-            elif generation.error or evaluation.error_message:
-                results.error_tasks += 1
-                status = "ERROR"
-                if verbose:
-                    error_msg = generation.error or evaluation.error_message or "Unknown error"
-                    print(f"ERROR: {error_msg[:50]}...")
-                if debug:
-                    print(f"\n--- DEBUG: {task.task_id} ---")
-                    print(f"Error: {generation.error or evaluation.error_message}")
-                    print(f"Response ({len(generation.content)} chars):")
-                    print(generation.content[:1000] if generation.content else "(empty)")
-                    if len(generation.content) > 1000:
-                        print(f"... ({len(generation.content) - 1000} more chars)")
-                    print("--- END DEBUG ---\n")
-            else:
-                results.failed_tasks += 1
-                status = "FAIL"
-                if verbose:
-                    print("FAIL")
-                if debug:
-                    print(f"\n--- DEBUG: {task.task_id} ---")
-                    print(f"Response ({len(generation.content)} chars):")
-                    print(generation.content[:1000] if generation.content else "(empty)")
-                    if len(generation.content) > 1000:
-                        print(f"... ({len(generation.content) - 1000} more chars)")
-                    print("--- END DEBUG ---\n")
-
-            # Progress callback for parallel monitoring
-            if progress_callback:
-                progress_callback(
-                    model_name,
-                    results.completed_tasks,
-                    len(self.tasks),
-                    results.passed_tasks,
-                    status,
-                )
-
-            # Checkpoint
-            if (i + 1) % self.config.checkpoint_interval == 0:
-                results.save(checkpoint_path)
-
+        results.results.sort(key=lambda r: order[r.task_id])
         results.end_time = datetime.now().isoformat()
         return results
+
+    def _record(
+        self, results, task, all_runs, verbose, debug, progress_callback, model_name,
+    ) -> None:
+        """Aggregate one finished task into the results (called from a single thread)."""
+        num_runs = self.config.runs.num_runs
+        if verbose:
+            print(f"[{results.completed_tasks + 1}/{len(self.tasks)}] {task.task_id}...",
+                  end=" ", flush=True)
+
+        # Aggregate results from multiple runs
+        if num_runs > 1:
+            passed_runs = sum(1 for _, ev in all_runs if ev.passed)
+            aggregate = self.config.runs.aggregate_method
+
+            if aggregate == "majority":
+                final_passed = passed_runs > num_runs // 2
+            elif aggregate == "any":
+                final_passed = passed_runs > 0
+            elif aggregate == "all":
+                final_passed = passed_runs == num_runs
+            else:
+                final_passed = all_runs[0][1].passed
+
+            # Use the first passing run, or the first run if none passed
+            best_idx = next((i for i, (_, ev) in enumerate(all_runs) if ev.passed), 0)
+            generation, evaluation = all_runs[best_idx]
+
+            # Override passed status based on aggregation
+            if final_passed != evaluation.passed:
+                evaluation = EvaluationResult(
+                    passed=final_passed,
+                    syntax_valid=evaluation.syntax_valid,
+                    test_passed=final_passed,
+                    error_message=evaluation.error_message,
+                    error_type=evaluation.error_type,
+                    stdout=evaluation.stdout,
+                )
+        else:
+            generation, evaluation = all_runs[0]
+
+        task_result = TaskResult(
+            task_id=task.task_id,
+            category=task.category,
+            entry_point=task.entry_point,
+            generation=generation,
+            evaluation=evaluation,
+        )
+        results.results.append(task_result)
+        results.completed_tasks += 1
+
+        if evaluation.passed:
+            results.passed_tasks += 1
+            status = "PASS"
+            if verbose:
+                print("PASS")
+        elif generation.error or evaluation.error_message:
+            results.error_tasks += 1
+            status = "ERROR"
+            if verbose:
+                error_msg = generation.error or evaluation.error_message or "Unknown error"
+                print(f"ERROR: {error_msg[:50]}...")
+            if debug:
+                print(f"\n--- DEBUG: {task.task_id} ---")
+                print(f"Error: {generation.error or evaluation.error_message}")
+                print(f"Response ({len(generation.content)} chars):")
+                print(generation.content[:1000] if generation.content else "(empty)")
+                if len(generation.content) > 1000:
+                    print(f"... ({len(generation.content) - 1000} more chars)")
+                print("--- END DEBUG ---\n")
+        else:
+            results.failed_tasks += 1
+            status = "FAIL"
+            if verbose:
+                print("FAIL")
+            if debug:
+                print(f"\n--- DEBUG: {task.task_id} ---")
+                print(f"Response ({len(generation.content)} chars):")
+                print(generation.content[:1000] if generation.content else "(empty)")
+                if len(generation.content) > 1000:
+                    print(f"... ({len(generation.content) - 1000} more chars)")
+                print("--- END DEBUG ---\n")
+
+        # Progress callback for parallel monitoring
+        if progress_callback:
+            progress_callback(
+                model_name,
+                results.completed_tasks,
+                len(self.tasks),
+                results.passed_tasks,
+                status,
+                task.task_id,
+            )
 
     def run_single(self, task_id: str, verbose: bool = True) -> TaskResult:
         """Run benchmark on a single task."""
@@ -488,7 +535,7 @@ def run_single_model_benchmark(
         progress_queue.put((model_name, 0, len(runner.tasks), 0, "STARTED"))
 
     # Create progress callback that sends to queue
-    def progress_callback(name, completed, total, passed, status):
+    def progress_callback(name, completed, total, passed, status, _task_id=None):
         if progress_queue:
             progress_queue.put((name, completed, total, passed, status))
 
@@ -850,7 +897,8 @@ def _save_result(
 
 
 def _run_variant(
-    name: str, config: BenchmarkConfig, variant: Variant, warmup_ms: Optional[float], debug: bool
+    name: str, config: BenchmarkConfig, variant: Variant, warmup_ms: Optional[float], debug: bool,
+    concurrency: int = 1, limiter: Optional[threading.Semaphore] = None,
 ) -> tuple[BenchmarkResults, Path]:
     runner = BenchmarkRunner(config=config)
     model = runner.model_config
@@ -874,18 +922,19 @@ def _run_variant(
         "max_tokens": model.max_tokens,
         "timeout": model.timeout,
         "warmup_ms": warmup_ms,
+        "concurrency": concurrency,
         "ignored_settings": ignored,
     }
 
-    def progress(_name, completed, total, passed, status):
-        task = runner.tasks[completed - 1]
-        print(f"[{display}] {completed}/{total} {task.task_id}: {status} ({passed} passed)",
+    def progress(_name, completed, total, passed, status, task_id):
+        print(f"[{display}] {completed}/{total} {task_id}: {status} ({passed} passed)",
               flush=True)
 
     results = runner.run(
         debug=debug, run_settings=settings, verbose=False,
         model_name=name, progress_callback=progress if config.verbose else None,
         stop_on_generation_error=model.provider == ProviderType.LOCAL,
+        concurrency=concurrency, limiter=limiter,
     )
     output = _save_result(results, config.output_dir, name, model, instruction)
     print(f"{display}: {results.passed_tasks}/{results.completed_tasks} passed -> {output}",
@@ -952,8 +1001,9 @@ def main():
         help="Local model warm-up timeout (default: 900s)",
     )
     parser.add_argument(
-        "--concurrency", "-x", type=int, default=1,
-        help="Concurrent variants for one model only (default: 1; models stay sequential)",
+        "--concurrency", "-x", type=int,
+        help="Max in-flight requests per model, shared by its variants and tasks "
+             "(default: the model's 'concurrency' setting, else 1; models stay sequential)",
     )
     parser.add_argument(
         "--dry-run",
@@ -997,7 +1047,7 @@ def main():
         parser.error("--host and --base-url are mutually exclusive")
     if args.exclude and not args.discover:
         parser.error("--exclude requires --discover")
-    if args.concurrency < 1:
+    if args.concurrency is not None and args.concurrency < 1:
         parser.error("--concurrency must be at least 1")
     if args.num_runs < 1:
         parser.error("--num-runs must be at least 1")
@@ -1107,12 +1157,12 @@ def main():
         system_prompts=args.system_prompt,
     )
 
-    if args.ablation and (len(variants) != 1 or args.concurrency != 1):
+    if args.ablation and (len(variants) != 1 or args.concurrency is not None):
         parser.error("--ablation cannot be combined with variant sweeps or --concurrency")
     local = any(c.provider == ProviderType.LOCAL for c in selected)
     if args.parallel is not None and (
         local or args.parallel < 0 or args.temperature or args.reasoning_effort or instructions
-        or args.concurrency != 1 or len(variants) > 1 or args.discover or args.dry_run
+        or args.concurrency is not None or len(variants) > 1 or args.discover or args.dry_run
         or args.max_tokens is not None or args.timeout is not None or len(args.model or []) > 1
     ):
         parser.error("--parallel is for hosted runs only; use --concurrency for local variants")
@@ -1166,17 +1216,17 @@ def main():
     if args.dry_run:
         warmups = sum(c.provider == ProviderType.LOCAL for c in selected)
         print(f"Models (sequential): {', '.join(models_to_run)}")
-        print(
-            f"Variants per model: {len(jobs)}; "
-            f"concurrency within a model: {args.concurrency}"
-        )
+        print(f"Variants per model: {len(jobs)}")
         print(f"Tasks per variant: {len(tasks)}; warm-up requests: {warmups}")
         planned = len(jobs) * len(tasks) * args.num_runs * len(selected) + warmups
         print(f"Planned API requests: {planned}")
         for name in models_to_run:
             model = models[name]
             target = f" base_url={model.base_url}" if model.provider == ProviderType.LOCAL else ""
-            print(f"  {name}: {model.provider.value}/{model.model_id}{target}")
+            print(
+                f"  {name}: {model.provider.value}/{model.model_id}{target} "
+                f"concurrency={args.concurrency or model.concurrency}"
+            )
             for variant, strategy, _ in jobs:
                 effective_model, effective_prompt = apply_variant(model, PromptConfig(), variant)
                 print(
@@ -1211,7 +1261,10 @@ def main():
                 print(f"{model_name}: {failures[model_name]}", file=sys.stderr, flush=True)
                 continue
         model_results = []
-        with ThreadPoolExecutor(max_workers=min(args.concurrency, len(jobs))) as executor:
+        concurrency = args.concurrency or model_config.concurrency
+        limiter = threading.BoundedSemaphore(concurrency)
+        print(f"Concurrency: {concurrency}", flush=True)
+        with ThreadPoolExecutor(max_workers=min(concurrency, len(jobs))) as executor:
             pending = {}
             for variant, strategy, description in jobs:
                 model, prompt = apply_variant(
@@ -1227,7 +1280,8 @@ def main():
                     ),
                 )
                 future = executor.submit(
-                    _run_variant, model_name, config, variant, warmup_ms, args.debug
+                    _run_variant, model_name, config, variant, warmup_ms, args.debug,
+                    concurrency, limiter,
                 )
                 pending[future] = label, prompt, description
             for future in as_completed(pending):

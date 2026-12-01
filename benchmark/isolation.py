@@ -16,10 +16,13 @@ against a proxy of the entry point:
 Used by `benchmark.evaluator.run_test`; `grade()` returns {"passed": bool, ...}.
 """
 
+import ast
 import multiprocessing
+import random
 import traceback
 
 import cloudpickle
+import numpy as np
 
 OUTER_GRACE = 5.0
 
@@ -63,15 +66,34 @@ def manifest(namespace: dict, entry_point: str, handles: dict) -> dict:
     return out
 
 
-def serve_candidate(conn, solution: str, entry_point: str) -> None:
+def serve_candidate(conn, solution: str, entry_point: str, test_style: str = "katas") -> None:
     import contextlib
     import io
+
+    from qiskit.quantum_info import (
+        Choi,
+        Clifford,
+        CNOTDihedral,
+        Operator,
+        ScalarOp,
+        SparsePauliOp,
+    )
+    from qiskit.transpiler.basepasses import TransformationPass
 
     handles: dict[int, object] = {}
 
     def export(value):
         """Keep callables in the worker; send a handle instead."""
-        if callable(value) and not isinstance(value, type):
+        if (
+            test_style == "human_eval"
+            and isinstance(value, type) and issubclass(value, TransformationPass)
+        ):
+            value = value()
+        if test_style == "human_eval" and isinstance(value, TransformationPass):
+            handles[id(value)] = value.run
+            return ("__remote_transformation_pass__", id(value))
+        value_types = (CNOTDihedral, Choi, Clifford, Operator, ScalarOp, SparsePauliOp)
+        if callable(value) and not isinstance(value, type) and type(value) not in value_types:
             handles[id(value)] = value
             return ("__remote_callable__", id(value))
         if isinstance(value, tuple):
@@ -94,14 +116,18 @@ def serve_candidate(conn, solution: str, entry_point: str) -> None:
 
     while True:
         try:
-            handle, args, kwargs = cloudpickle.loads(conn.recv_bytes())
+            handle, args, kwargs, random_state = cloudpickle.loads(conn.recv_bytes())
         except EOFError:
             return
         try:
+            if random_state is not None:
+                random.setstate(random_state[0])
+                np.random.set_state(random_state[1])
             with contextlib.redirect_stdout(io.StringIO()):
                 result = handles[handle](*args, **kwargs)
             # Pickle result and args together so identity (`return qc`) survives.
-            out = ("ok", (export(result), args, kwargs))
+            new_state = (random.getstate(), np.random.get_state()) if random_state else None
+            out = ("ok", (export(result), args, kwargs, new_state))
             payload = cloudpickle.dumps(out)
         except BaseException as error:  # noqa: BLE001
             try:
@@ -157,33 +183,57 @@ def sync_in_place(original, updated) -> None:
 
 
 class Remote:
-    def __init__(self, conn, timeout: float):
+    def __init__(self, conn, timeout: float, share_random_state: bool = False):
         self.conn = conn
         self.timeout = timeout
+        self.share_random_state = share_random_state
 
-    def call(self, handle: int, args, kwargs):
-        self.conn.send_bytes(cloudpickle.dumps((handle, args, kwargs)))
+    def call(self, handle: int, args, kwargs, *, sync_identity: bool = True):
+        state = (random.getstate(), np.random.get_state()) if self.share_random_state else None
+        self.conn.send_bytes(cloudpickle.dumps((handle, args, kwargs, state)))
         if not self.conn.poll(self.timeout):
             raise TimeoutError("candidate call timed out")
         status, value = cloudpickle.loads(self.conn.recv_bytes())
         if status == "raise":
             raise value
-        result, new_args, new_kwargs = value
+        result, new_args, new_kwargs, new_state = value
+        if new_state is not None:
+            random.setstate(new_state[0])
+            np.random.set_state(new_state[1])
         mapping = {}
         for old, new in zip(args, new_args):
             sync_in_place(old, new)
-            mapping[id(new)] = old
+            if sync_identity:
+                mapping[id(new)] = old
         for key, old in kwargs.items():
             sync_in_place(old, new_kwargs[key])
-            mapping[id(new_kwargs[key])] = old
+            if sync_identity:
+                mapping[id(new_kwargs[key])] = old
         return self.wrap(result, mapping)
 
     def wrap(self, value, mapping):
         if id(value) in mapping:
             return mapping[id(value)]
-        if isinstance(value, tuple) and len(value) == 2 and value[0] == "__remote_callable__":
+        if (
+            isinstance(value, tuple) and len(value) == 2
+            and isinstance(value[0], str) and value[0] == "__remote_callable__"
+        ):
             handle = value[1]
             return lambda *a, **k: self.call(handle, a, k)
+        if (
+            isinstance(value, tuple) and len(value) == 2
+            and isinstance(value[0], str) and value[0] == "__remote_transformation_pass__"
+        ):
+            from qiskit.transpiler.basepasses import TransformationPass
+
+            remote = self
+            handle = value[1]
+
+            class RemoteTransformationPass(TransformationPass):
+                def run(self, dag):
+                    return remote.call(handle, (dag,), {}, sync_identity=False)
+
+            return RemoteTransformationPass()
         if isinstance(value, tuple):
             return tuple(self.wrap(v, mapping) for v in value)
         if isinstance(value, list):
@@ -217,10 +267,15 @@ def resolve_manifest(entries: dict, remote: Remote) -> dict:
     return resolved
 
 
-def grade(solution: str, test: str, entry_point: str, timeout: float) -> dict:
+def grade(
+    solution: str, test: str, entry_point: str, timeout: float,
+    test_style: str = "katas", test_imports: str = "",
+) -> dict:
     ctx = multiprocessing.get_context("spawn")
     conn, worker_conn = ctx.Pipe()
-    worker = ctx.Process(target=serve_candidate, args=(worker_conn, solution, entry_point))
+    worker = ctx.Process(
+        target=serve_candidate, args=(worker_conn, solution, entry_point, test_style)
+    )
     worker.start()
     worker_conn.close()
     try:
@@ -230,10 +285,30 @@ def grade(solution: str, test: str, entry_point: str, timeout: float) -> dict:
         if status == "error":
             return {"passed": False, "error_type": "SolutionError", "error": detail}
 
-        remote = Remote(conn, timeout)
+        remote = Remote(conn, timeout, share_random_state=test_style == "human_eval")
         namespace: dict = {"__name__": "katas_test"}
         namespace.update(resolve_manifest(detail, remote))
         namespace[entry_point] = lambda *a, **k: remote.call(0, a, k)
+        if test_style == "human_eval":
+            exec(test_imports, namespace)
+            tree = ast.parse(test)
+            tree.body = [
+                node for node in tree.body
+                if not (
+                    isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name) and node.value.func.id == "check"
+                    and len(node.value.args) == 1
+                    and isinstance(node.value.args[0], ast.Name)
+                    and node.value.args[0].id == entry_point and not node.value.keywords
+                )
+            ]
+            exec(compile(tree, "<human-eval-test>", "exec"), namespace)
+            if not callable(namespace.get("check")):
+                return {"passed": False, "error_type": "MissingTest", "error": "Missing check"}
+            namespace["check"](lambda *a, **k: remote.call(0, a, k))
+            return {"passed": True}
+        if test_style != "katas":
+            raise ValueError(f"Unknown test style: {test_style}")
         exec(test, namespace)
         # Re-bind after exec in case the test imported a same-named symbol.
         namespace[entry_point] = lambda *a, **k: remote.call(0, a, k)

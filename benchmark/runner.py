@@ -1,5 +1,6 @@
 """Benchmark runner for quantum katas dataset."""
 
+import ast
 import hashlib
 import json
 import math
@@ -168,28 +169,84 @@ class Task:
     canonical_solution: str
     test: str
     entry_point: str
+    test_style: str = "katas"
+    test_imports: str = ""
 
     @property
     def category(self) -> str:
         return self.task_id.split("/")[0]
 
 
+@dataclass
+class Dataset:
+    tasks: list[Task]
+    name: str
+    sha256: str
+
+
+def load_dataset(path: Path) -> Dataset:
+    """Load Katas JSONL or a Qiskit HumanEval JSON array."""
+    data = path.read_bytes()
+    text = data.decode("utf-8")
+    human_eval = text.lstrip().startswith("[")
+    rows = json.loads(text) if human_eval else [json.loads(line) for line in text.splitlines()]
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Dataset must contain at least one task")
+    tasks = []
+    editions = set()
+    ids = set()
+    for row in rows:
+        fields = ("task_id", "prompt", "canonical_solution", "test", "entry_point")
+        if not isinstance(row, dict) or any(
+            not isinstance(row.get(field), str) or not row[field].strip() for field in fields
+        ):
+            raise ValueError(f"Every task must have nonempty string fields: {', '.join(fields)}")
+        if row["task_id"] in ids:
+            raise ValueError(f"Duplicate task ID: {row['task_id']}")
+        ids.add(row["task_id"])
+        imports = ""
+        if human_eval:
+            if not row["task_id"].startswith("qiskitHumanEval/"):
+                raise ValueError("JSON arrays must contain Qiskit HumanEval tasks")
+            try:
+                test = ast.parse(row["test"])
+            except SyntaxError as error:
+                raise ValueError(f"{row['task_id']}: invalid test: {error}") from error
+            if not any(isinstance(n, ast.FunctionDef) and n.name == "check" for n in test.body):
+                raise ValueError(f"{row['task_id']}: missing check(candidate)")
+            try:
+                prompt = ast.parse(row["prompt"])
+            except SyntaxError:
+                prompt = None
+            standard = prompt is not None and any(
+                isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and n.name == row["entry_point"] for n in prompt.body
+            )
+            editions.add("standard" if standard else "hard")
+            if standard:
+                imports = "\n".join(
+                    ast.get_source_segment(row["prompt"], node)
+                    for node in prompt.body if isinstance(node, (ast.Import, ast.ImportFrom))
+                )
+        tasks.append(Task(
+            *(row[field] for field in fields),
+            test_style="human_eval" if human_eval else "katas",
+            test_imports=imports,
+        ))
+    if len(editions) > 1:
+        raise ValueError("HumanEval dataset mixes standard and hard prompts")
+    name = f"qiskit-humaneval-{editions.pop()}" if human_eval else path.stem
+    return Dataset(tasks, name, hashlib.sha256(data).hexdigest())
+
+
 def load_tasks(
     path: Path, task_ids: Optional[list[str]] = None, categories: Optional[list[str]] = None,
 ) -> list[Task]:
-    with path.open(encoding="utf-8") as rows:
-        tasks = (
-            Task(
-                row["task_id"], row["prompt"], row["canonical_solution"],
-                row["test"], row["entry_point"],
-            )
-            for row in map(json.loads, rows)
-        )
-        return [
-            task for task in tasks
-            if (not task_ids or task.task_id in task_ids)
-            and (not categories or task.category in categories)
-        ]
+    return [
+        task for task in load_dataset(path).tasks
+        if (not task_ids or task.task_id in task_ids)
+        and (not categories or task.category in categories)
+    ]
 
 
 class BenchmarkRunner:
@@ -218,9 +275,16 @@ class BenchmarkRunner:
         if dataset_path:
             self.config.dataset_path = Path(dataset_path)
 
-        self.tasks = load_tasks(
-            self.config.dataset_path, self.config.task_ids, self.config.categories
-        )
+        self.dataset = load_dataset(self.config.dataset_path)
+        if self.dataset.name.startswith("qiskit-humaneval-") and (
+            self.config.prompt.strategy.value.startswith("few_shot_")
+        ):
+            raise ValueError("Few-shot prompting is not supported for Qiskit HumanEval")
+        self.tasks = [
+            task for task in self.dataset.tasks
+            if (not self.config.task_ids or task.task_id in self.config.task_ids)
+            and (not self.config.categories or task.category in self.config.categories)
+        ]
         self._providers = {self.model_config.temperature: self.provider}
         self._providers_lock = threading.Lock()
 
@@ -286,6 +350,8 @@ class BenchmarkRunner:
                 test_code=task.test,
                 entry_point=task.entry_point,
                 timeout=self.config.evaluation.timeout_seconds,
+                test_style=task.test_style,
+                test_imports=task.test_imports,
             )
 
         return generation, evaluation
@@ -332,6 +398,8 @@ class BenchmarkRunner:
                 "vary_temperature": self.config.runs.vary_temperature and num_runs > 1,
                 "prompt_strategy": self.config.prompt.strategy.value,
                 "system_prompt": self.config.prompt.system_prompt,
+                "dataset": self.dataset.name,
+                "dataset_sha256": self.dataset.sha256,
                 **(run_settings or {}),
             },
         )
@@ -950,7 +1018,8 @@ def main():
     parser.add_argument("--model", "-m", nargs="+", help="One or more model keys")
     parser.add_argument("--config", "-c", help="JSON config file with model definitions")
     parser.add_argument(
-        "--dataset", default="dataset/qiskit_quantumkatas.jsonl", help="Dataset path"
+        "--dataset", default="dataset/qiskit_quantumkatas.jsonl",
+        help="Katas JSONL or Qiskit HumanEval JSON dataset path",
     )
     parser.add_argument("--output", "-o", default="results", help="Output directory")
     parser.add_argument("--categories", nargs="+", help="Filter by categories")
@@ -1169,11 +1238,26 @@ def main():
 
     dataset = Path(args.dataset)
     try:
-        tasks = load_tasks(dataset, args.task_ids, args.categories)
+        dataset_info = load_dataset(dataset)
     except (OSError, ValueError, KeyError) as error:
         parser.error(f"Cannot load dataset {dataset}: {error}")
+    tasks = [
+        task for task in dataset_info.tasks
+        if (not args.task_ids or task.task_id in args.task_ids)
+        and (not args.categories or task.category in args.categories)
+    ]
     if not tasks:
         parser.error("No dataset tasks match the supplied filters")
+    if dataset_info.name.startswith("qiskit-humaneval-"):
+        strategies = (
+            args.ablation_strategies or [item[0] for item in ABLATION_CONFIGS]
+            if args.ablation else [args.prompt_strategy]
+        )
+        if any(strategy.startswith("few_shot_") for strategy in strategies):
+            parser.error(
+                "Few-shot prompting is not supported for Qiskit HumanEval; "
+                "choose zero_shot or chain_of_thought"
+            )
     output_dir = Path(args.output)
     if not args.dry_run:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1216,6 +1300,7 @@ def main():
     if args.dry_run:
         warmups = sum(c.provider == ProviderType.LOCAL for c in selected)
         print(f"Models (sequential): {', '.join(models_to_run)}")
+        print(f"Dataset: {dataset_info.name} (sha256: {dataset_info.sha256})")
         print(f"Variants per model: {len(jobs)}")
         print(f"Tasks per variant: {len(tasks)}; warm-up requests: {warmups}")
         planned = len(jobs) * len(tasks) * args.num_runs * len(selected) + warmups

@@ -73,7 +73,10 @@ def check_syntax(code: str) -> tuple[bool, Optional[str]]:
         return False, f"SyntaxError at line {e.lineno}: {e.msg}"
 
 
-def _grade_worker(code: str, test_code: str, entry_point: str, timeout: float, result_queue):
+def _grade_worker(
+    code: str, test_code: str, entry_point: str, timeout: float, result_queue,
+    test_style: str, test_imports: str,
+):
     """Run the isolated grader in its own process, so a hung or crashing test can't
     take the runner down. The grader runs the candidate in a further process that never
     sees the test source; see benchmark/isolation.py."""
@@ -83,7 +86,7 @@ def _grade_worker(code: str, test_code: str, entry_point: str, timeout: float, r
     try:
         from benchmark.isolation import grade
 
-        result = grade(code, test_code, entry_point, timeout)
+        result = grade(code, test_code, entry_point, timeout, test_style, test_imports)
     except BaseException as e:  # noqa: BLE001
         result = {"passed": False, "error_type": type(e).__name__, "error": str(e)}
     finally:
@@ -97,6 +100,8 @@ def run_test(
     test_code: str,
     entry_point: str,
     timeout: float = 30.0,
+    test_style: str = "katas",
+    test_imports: str = "",
 ) -> tuple[bool, Optional[str], Optional[str], Optional[str]]:
     """Run test code against solution with timeout.
 
@@ -110,7 +115,7 @@ def run_test(
 
     process = ctx.Process(
         target=_grade_worker,
-        args=(code, test_code, entry_point, timeout, result_queue),
+        args=(code, test_code, entry_point, timeout, result_queue, test_style, test_imports),
     )
     process.start()
     # Each candidate call has its own `timeout`; the whole test gets a wider bound.
@@ -138,6 +143,8 @@ def evaluate_solution(
     test_code: str,
     entry_point: str,
     timeout: float = 30.0,
+    test_style: str = "katas",
+    test_imports: str = "",
 ) -> EvaluationResult:
     """Evaluate a generated solution.
 
@@ -170,6 +177,8 @@ def evaluate_solution(
         test_code,
         entry_point,
         timeout,
+        test_style,
+        test_imports,
     )
 
     return EvaluationResult(

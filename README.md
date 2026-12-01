@@ -3,6 +3,7 @@
 Evaluate language models on 350 quantum programming tasks translated from
 Microsoft's [QuantumKatas](https://github.com/microsoft/QuantumKatas) to Qiskit.
 Each generated solution is run against its task tests in an isolated process.
+The runner also supports the two Qiskit HumanEval datasets from a separate checkout.
 
 ## Install
 
@@ -209,6 +210,50 @@ LiteLLM forwards requests, so the backend behind the route decides.
 Waiting requests count against `--timeout`; raise it when the server queues.
 If a local request fails, queued tasks of that variant are cancelled and a
 checkpoint is written.
+
+## Qiskit HumanEval datasets
+
+The Qiskit HumanEval datasets
+are separate from Quantum Katas and are not bundled here.
+Use a local checkout and install the optional dependencies:
+
+```bash
+uv sync --extra human-eval
+```
+
+From this repository, select either dataset using its path:
+
+```bash
+uv run --extra human-eval qk-benchmark --model qwen3.8-flash-next \
+  --dataset ../qiskit-human-eval/dataset/dataset_qiskit_test_human_eval.json \
+  --task-ids qiskitHumanEval/0 --output results/humaneval-standard
+
+uv run --extra human-eval qk-benchmark --model qwen3.8-flash-next \
+  --dataset ../qiskit-human-eval/dataset/dataset_qiskit_test_human_eval_hard.json \
+  --task-ids qiskitHumanEval/0 --output results/humaneval-hard
+```
+
+Both editions contain 151 tasks with matching IDs.
+The standard edition gives imports and a function signature; the hard edition
+gives a natural-language request.
+For both, the runner asks the model for complete executable Python code.
+Few-shot strategies are not supported for these datasets; an ablation must
+explicitly select non-few-shot strategies, for example
+`--ablation --ablation-strategies zero_shot chain_of_thought`.
+
+Some tasks require Graphviz or IBM Quantum credentials and may call remote IBM
+services; others are platform-sensitive or use random sampling.
+All selected tasks run, including those upstream excludes from CI.
+Missing packages, Graphviz, credentials, or service failures are reported as
+errors rather than skipped.
+Only use trusted datasets: their tests execute Python code, and process
+isolation is not an operating-system sandbox.
+
+Results record the dataset name and SHA-256 hash.
+Use separate output directories and compare results only for the same dataset,
+task selection and prompting strategy.
+The comparison report labels dataset versions and warns when dataset identities
+differ or are missing from older results.
 
 ## Results
 

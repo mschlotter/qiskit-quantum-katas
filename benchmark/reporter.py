@@ -267,10 +267,15 @@ class BenchmarkReport:
     system_prompt: Optional[str] = None
     num_runs: int = 1
     variant: Optional[str] = None
+    dataset: Optional[str] = None
+    dataset_sha256: Optional[str] = None
 
     @property
     def display_name(self) -> str:
-        return f"{self.model_id} [{self.variant}]" if self.variant else self.model_id
+        name = f"{self.model_id} [{self.variant}]" if self.variant else self.model_id
+        if self.dataset and self.dataset_sha256:
+            name += f" ({self.dataset}, {self.dataset_sha256[:12]})"
+        return name
 
 
 def load_results(path: Path) -> dict:
@@ -371,6 +376,8 @@ def generate_report(results: dict, include_stats: bool = True) -> BenchmarkRepor
         total_output_tokens=total_output_tokens,
         error_breakdown=dict(error_breakdown),
         variant=run_settings.get("variant"),
+        dataset=run_settings.get("dataset"),
+        dataset_sha256=run_settings.get("dataset_sha256"),
         stats=overall_stats,
     )
 
@@ -491,9 +498,17 @@ def compare_reports(
     lines = [
         "# Model Comparison",
         "",
-        "## Overall Results",
-        "",
     ]
+    datasets = {(r.dataset, r.dataset_sha256) for r in reports}
+    if len(datasets) > 1 or (len(reports) > 1 and any(
+        not report.dataset or not report.dataset_sha256 for report in reports
+    )):
+        lines.extend([
+            "**Warning:** Results use different or unknown datasets "
+            "and are not directly comparable.",
+            "",
+        ])
+    lines.extend(["## Overall Results", ""])
 
     if include_ci:
         lines.extend([

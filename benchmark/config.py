@@ -91,7 +91,7 @@ The code should be complete and ready to execute.""",
 
     "detailed": """You are an expert quantum computing programmer with deep knowledge of Qiskit, quantum algorithms, and quantum mechanics.
 
-Your task is to implement quantum computing functions using Qiskit (version 1.0+).
+Your task is to implement quantum computing functions using Qiskit (version 2.0+).
 
 Requirements:
 - Use standard Qiskit imports (QuantumCircuit, QuantumRegister, etc.)

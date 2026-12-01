@@ -21,7 +21,6 @@ from .config import (
     BenchmarkConfig,
     ModelConfig,
     PromptConfig,
-    PromptStrategy,
     ProviderType,
     RunConfig,
     find_models,
@@ -44,52 +43,6 @@ from .variants import (
 )
 
 load_dotenv()
-
-
-def load_few_shot_examples(dataset_path: Path, n: int, exclude_ids: list[str] = None) -> list[dict]:
-    """Load n few-shot examples from the dataset.
-
-    Args:
-        dataset_path: Path to the JSONL dataset
-        n: Number of examples to load
-        exclude_ids: Task IDs to exclude (e.g., the current task being evaluated)
-
-    Returns:
-        List of {prompt, solution} dicts
-    """
-    exclude_ids = exclude_ids or []
-    examples = []
-
-    with open(dataset_path) as f:
-        for line in f:
-            data = json.loads(line)
-            if data["task_id"] in exclude_ids:
-                continue
-            # Prefer simpler tasks for examples
-            if data["task_id"].startswith(("BasicGates/", "Superposition/")):
-                examples.append({
-                    "prompt": data["prompt"],
-                    "solution": data["canonical_solution"],
-                })
-            if len(examples) >= n:
-                break
-
-    return examples
-
-
-def format_few_shot_prompt(task_prompt: str, examples: list[dict]) -> str:
-    """Format a prompt with few-shot examples."""
-    parts = ["Here are some examples of quantum computing implementations:\n"]
-
-    for i, ex in enumerate(examples, 1):
-        parts.append(f"Example {i}:")
-        parts.append(f"Task: {ex['prompt'][:200]}...")
-        parts.append(f"Solution:\n```python\n{ex['solution']}\n```\n")
-
-    parts.append("Now implement the following:\n")
-    parts.append(task_prompt)
-
-    return "\n".join(parts)
 
 
 @dataclass
@@ -276,10 +229,6 @@ class BenchmarkRunner:
             self.config.dataset_path = Path(dataset_path)
 
         self.dataset = load_dataset(self.config.dataset_path)
-        if self.dataset.name.startswith("qiskit-humaneval-") and (
-            self.config.prompt.strategy.value.startswith("few_shot_")
-        ):
-            raise ValueError("Few-shot prompting is not supported for Qiskit HumanEval")
         self.tasks = [
             task for task in self.dataset.tasks
             if (not self.config.task_ids or task.task_id in self.config.task_ids)
@@ -297,34 +246,9 @@ class BenchmarkRunner:
                 )
             return self._providers[temperature]
 
-    def _prepare_prompt(self, task: Task) -> tuple[str, str]:
-        """Prepare the prompt and system prompt for a task.
-
-        Returns:
-            (task_prompt, system_prompt)
-        """
-        system_prompt = self.config.prompt.get_system_prompt()
-        task_prompt = task.prompt
-
-        # Handle few-shot prompting
-        strategy = self.config.prompt.strategy
-        if strategy in (PromptStrategy.FEW_SHOT_1, PromptStrategy.FEW_SHOT_3, PromptStrategy.FEW_SHOT_5):
-            n_examples = int(strategy.value.split("_")[-1])
-            examples = self.config.prompt.few_shot_examples
-            if not examples:
-                # Load examples from dataset
-                examples = load_few_shot_examples(
-                    self.config.dataset_path,
-                    n=n_examples,
-                    exclude_ids=[task.task_id],
-                )
-            task_prompt = format_few_shot_prompt(task.prompt, examples[:n_examples])
-
-        return task_prompt, system_prompt
-
     def _run_single_task(self, task: Task, run_idx: int = 0) -> tuple[GenerationResult, EvaluationResult]:
         """Run a single task and return generation and evaluation results."""
-        task_prompt, system_prompt = self._prepare_prompt(task)
+        system_prompt = self.config.prompt.get_system_prompt()
 
         temperature = self.model_config.temperature
         if self.config.runs.num_runs > 1 and run_idx > 0 and self.config.runs.vary_temperature:
@@ -335,7 +259,7 @@ class BenchmarkRunner:
             else:
                 temperature = min(0.3, 0.1 * run_idx)
 
-        generation = self._provider_for(temperature).generate(task_prompt, system_prompt)
+        generation = self._provider_for(temperature).generate(task.prompt, system_prompt)
 
         if generation.error:
             evaluation = EvaluationResult(
@@ -396,8 +320,6 @@ class BenchmarkRunner:
                 "num_runs": num_runs,
                 "aggregate": self.config.runs.aggregate_method,
                 "vary_temperature": self.config.runs.vary_temperature and num_runs > 1,
-                "prompt_strategy": self.config.prompt.strategy.value,
-                "system_prompt": self.config.prompt.system_prompt,
                 "dataset": self.dataset.name,
                 "dataset_sha256": self.dataset.sha256,
                 **(run_settings or {}),
@@ -622,316 +544,6 @@ def run_single_model_benchmark(
     return model_name, output_file, results.pass_rate
 
 
-# Ablation study configurations
-ABLATION_CONFIGS = [
-    # (strategy, system_prompt, description)
-    ("zero_shot", "default", "Zero-shot with default prompt"),
-    ("zero_shot", "minimal", "Zero-shot with minimal prompt"),
-    ("zero_shot", "detailed", "Zero-shot with detailed prompt"),
-    ("few_shot_1", "default", "1-shot with default prompt"),
-    ("few_shot_3", "default", "3-shot with default prompt"),
-    ("few_shot_5", "default", "5-shot with default prompt"),
-    ("chain_of_thought", "chain_of_thought", "Chain-of-thought prompting"),
-]
-
-
-def run_single_model_ablation(
-    model_name: str,
-    model_config: ModelConfig,
-    configs: list[tuple[str, str, str]],
-    dataset_path: Path,
-    output_dir: Path,
-    categories: Optional[list[str]],
-    task_ids: Optional[list[str]],
-    verbose: bool,
-    num_runs: int,
-    aggregate_method: str,
-    progress_queue=None,
-) -> dict:
-    """Run ablation study for a single model. Used for parallel execution.
-
-    Args:
-        model_name: Name of the model
-        model_config: Model configuration
-        configs: List of (strategy, system_prompt, description) tuples
-        dataset_path: Path to dataset
-        output_dir: Output directory for results
-        categories: Optional category filter
-        task_ids: Optional task ID filter
-        verbose: Whether to print progress
-        num_runs: Number of runs per task
-        aggregate_method: How to aggregate multiple runs
-        progress_queue: Optional queue for progress updates
-
-    Returns:
-        Dictionary with model results for all configurations
-    """
-    run_config = RunConfig(
-        num_runs=num_runs,
-        aggregate_method=aggregate_method,
-    )
-
-    model_results = []
-
-    if progress_queue:
-        progress_queue.put((model_name, "STARTED", 0, len(configs), None))
-
-    for config_idx, (strategy, system_prompt, desc) in enumerate(configs):
-        if progress_queue:
-            progress_queue.put((model_name, "CONFIG", config_idx, len(configs), desc))
-
-        prompt_config = PromptConfig(
-            strategy=PromptStrategy(strategy),
-            system_prompt=system_prompt,
-        )
-
-        config = BenchmarkConfig(
-            model=model_config,
-            dataset_path=dataset_path,
-            output_dir=output_dir,
-            categories=categories,
-            task_ids=task_ids,
-            verbose=verbose and not progress_queue,
-            prompt=prompt_config,
-            runs=run_config,
-        )
-
-        runner = BenchmarkRunner(config=config)
-        results = runner.run()
-
-        output_file = _save_result(results, output_dir, model_name, model_config)
-
-        model_results.append({
-            "strategy": strategy,
-            "system_prompt": system_prompt,
-            "description": desc,
-            "pass_rate": results.pass_rate,
-            "passed": results.passed_tasks,
-            "total": results.completed_tasks,
-            "output_file": str(output_file),
-        })
-
-        if progress_queue:
-            progress_queue.put((
-                model_name, "RESULT", config_idx + 1, len(configs),
-                f"{desc}: {results.pass_rate:.1%}"
-            ))
-
-    if progress_queue:
-        progress_queue.put((model_name, "DONE", len(configs), len(configs), None))
-
-    return {
-        "model": model_name,
-        "model_id": model_config.model_id,
-        "results": model_results,
-    }
-
-
-def run_ablation_study(
-    models_to_run: list[str],
-    models: dict[str, ModelConfig],
-    args,
-    output_dir: Path,
-):
-    """Run ablation study across all prompting configurations.
-
-    Runs each model with each prompting strategy combination and produces
-    a summary comparison at the end. Supports parallel execution with --parallel.
-    """
-    from concurrent.futures import ProcessPoolExecutor, as_completed
-
-    # Filter configs if specific strategies requested
-    if args.ablation_strategies:
-        configs = [
-            (s, p, d) for s, p, d in ABLATION_CONFIGS
-            if s in args.ablation_strategies
-        ]
-    else:
-        configs = ABLATION_CONFIGS
-
-    total_runs = len(models_to_run) * len(configs)
-    parallel = args.parallel is not None and len(models_to_run) > 1
-
-    print(f"\n{'='*70}")
-    print("ABLATION STUDY" + (" (PARALLEL)" if parallel else ""))
-    print(f"{'='*70}")
-    print(f"Models: {', '.join(models_to_run)}")
-    print(f"Configurations: {len(configs)}")
-    print(f"Total benchmark runs: {total_runs}")
-    if parallel:
-        max_workers = args.parallel if args.parallel > 0 else len(models_to_run)
-        print(f"Parallel workers: {max_workers}")
-    print(f"{'='*70}\n")
-
-    # Print configurations to run
-    print("Configurations:")
-    for i, (strategy, system_prompt, desc) in enumerate(configs, 1):
-        print(f"  {i}. {desc} ({strategy} + {system_prompt})")
-    print()
-
-    all_results = []
-
-    if parallel:
-        # Parallel execution across models
-        import threading
-        from multiprocessing import Manager
-
-        max_workers = args.parallel if args.parallel > 0 else len(models_to_run)
-
-        manager = Manager()
-        progress_queue = manager.Queue()
-        stop_progress = threading.Event()
-
-        def progress_monitor(queue):
-            """Monitor progress queue and update display."""
-            while not stop_progress.is_set():
-                try:
-                    msg = queue.get(timeout=0.5)
-                    if msg is None:
-                        break
-                    model_name, status, current, total, info = msg
-
-                    if status == "STARTED":
-                        print(f"  [{model_name}] Started ablation study ({total} configs)", flush=True)
-                    elif status == "CONFIG":
-                        print(f"  [{model_name}] Running config {current + 1}/{total}: {info}", flush=True)
-                    elif status == "RESULT":
-                        print(f"  [{model_name}] Completed {current}/{total} - {info}", flush=True)
-                    elif status == "DONE":
-                        print(f"  [{model_name}] Completed all configurations", flush=True)
-                except Exception:
-                    pass
-
-        # Start progress monitor thread
-        monitor_thread = threading.Thread(target=progress_monitor, args=(progress_queue,), daemon=True)
-        monitor_thread.start()
-
-        print(f"Starting parallel ablation with {max_workers} workers...\n")
-
-        with ProcessPoolExecutor(max_workers=max_workers) as executor:
-            futures = {
-                executor.submit(
-                    run_single_model_ablation,
-                    model_name,
-                    models[model_name],
-                    configs,
-                    Path(args.dataset),
-                    output_dir,
-                    args.categories,
-                    args.task_ids,
-                    not args.quiet,
-                    args.num_runs,
-                    args.aggregate,
-                    progress_queue,
-                ): model_name
-                for model_name in models_to_run
-            }
-
-            for future in as_completed(futures):
-                model_name = futures[future]
-                try:
-                    result = future.result()
-                    all_results.append(result)
-                    best_rate = max(r["pass_rate"] for r in result["results"])
-                    print(f"\n[{model_name}] COMPLETED - Best: {best_rate:.1%}")
-                except Exception as e:
-                    print(f"\n[{model_name}] FAILED: {e}")
-
-        # Stop progress monitor
-        stop_progress.set()
-        progress_queue.put(None)
-        monitor_thread.join(timeout=1.0)
-
-    else:
-        # Sequential execution
-        run_count = 0
-        for model_name in models_to_run:
-            model_config = models[model_name]
-            model_results = []
-
-            print(f"\n{'='*60}")
-            print(f"Model: {model_name} ({model_config.model_id})")
-            print(f"{'='*60}")
-
-            for strategy, system_prompt, desc in configs:
-                run_count += 1
-                print(f"\n[{run_count}/{total_runs}] {desc}...")
-
-                prompt_config = PromptConfig(
-                    strategy=PromptStrategy(strategy),
-                    system_prompt=system_prompt,
-                )
-
-                run_config = RunConfig(
-                    num_runs=args.num_runs,
-                    aggregate_method=args.aggregate,
-                )
-
-                config = BenchmarkConfig(
-                    model=model_config,
-                    dataset_path=Path(args.dataset),
-                    output_dir=output_dir,
-                    categories=args.categories,
-                    task_ids=args.task_ids,
-                    verbose=not args.quiet,
-                    prompt=prompt_config,
-                    runs=run_config,
-                )
-
-                runner = BenchmarkRunner(config=config)
-                results = runner.run(debug=args.debug)
-
-                output_file = _save_result(results, output_dir, model_name, model_config)
-
-                model_results.append({
-                    "strategy": strategy,
-                    "system_prompt": system_prompt,
-                    "description": desc,
-                    "pass_rate": results.pass_rate,
-                    "passed": results.passed_tasks,
-                    "total": results.completed_tasks,
-                    "output_file": str(output_file),
-                })
-
-                print(f"  Pass rate: {results.pass_rate:.1%} ({results.passed_tasks}/{results.completed_tasks})")
-                print(f"  Saved to: {output_file}")
-
-            all_results.append({
-                "model": model_name,
-                "model_id": model_config.model_id,
-                "results": model_results,
-            })
-
-    # Print summary
-    print(f"\n\n{'='*70}")
-    print("ABLATION STUDY SUMMARY")
-    print(f"{'='*70}\n")
-
-    # Create summary table
-    header = "| Model | " + " | ".join(c[0][:8] for c in configs) + " |"
-    separator = "|" + "---|" * (len(configs) + 1)
-    print(header)
-    print(separator)
-
-    for model_data in sorted(all_results, key=lambda x: x["model"]):
-        row = f"| {model_data['model'][:15]} |"
-        for result in model_data["results"]:
-            row += f" {result['pass_rate']:.0%} |"
-        print(row)
-
-    print()
-
-    # Save ablation summary
-    summary_file = output_dir / f"ablation_summary_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-    with open(summary_file, "w") as f:
-        json.dump({
-            "models": models_to_run,
-            "configurations": [{"strategy": s, "system_prompt": p, "description": d} for s, p, d in configs],
-            "results": all_results,
-        }, f, indent=2)
-    print(f"Summary saved to: {summary_file}")
-
-
 def _safe_filename(value: str) -> str:
     """Make a model or variant name safe for an output filename."""
     import re
@@ -1081,30 +693,11 @@ def main():
     )
 
     parser.add_argument(
-        "--prompt-strategy",
-        choices=["zero_shot", "few_shot_1", "few_shot_3", "few_shot_5", "chain_of_thought"],
-        default="zero_shot",
-        help="Prompting strategy (default: zero_shot)",
-    )
-    parser.add_argument(
-        "--system-prompt", nargs="+",
-        choices=["default", "minimal", "detailed", "chain_of_thought"],
-        help="System prompt variant(s) to sweep (default: default)",
-    )
-    parser.add_argument(
         "--num-runs", type=int, default=1, help="Number of runs per task (default: 1)"
     )
     parser.add_argument(
         "--aggregate", choices=["majority", "any", "all"], default="majority",
         help="How to aggregate multiple runs (default: majority)",
-    )
-    parser.add_argument(
-        "--ablation", action="store_true", help="Run prompting ablation configurations"
-    )
-    parser.add_argument(
-        "--ablation-strategies", nargs="+",
-        choices=["zero_shot", "few_shot_1", "few_shot_3", "few_shot_5", "chain_of_thought"],
-        default=None,
     )
     parser.add_argument(
         "--parallel", "-p", type=int, nargs="?", const=0, default=None,
@@ -1223,11 +816,8 @@ def main():
         temperatures=args.temperature,
         reasoning_efforts=args.reasoning_effort,
         instructions=instructions,
-        system_prompts=args.system_prompt,
     )
 
-    if args.ablation and (len(variants) != 1 or args.concurrency is not None):
-        parser.error("--ablation cannot be combined with variant sweeps or --concurrency")
     local = any(c.provider == ProviderType.LOCAL for c in selected)
     if args.parallel is not None and (
         local or args.parallel < 0 or args.temperature or args.reasoning_effort or instructions
@@ -1248,16 +838,6 @@ def main():
     ]
     if not tasks:
         parser.error("No dataset tasks match the supplied filters")
-    if dataset_info.name.startswith("qiskit-humaneval-"):
-        strategies = (
-            args.ablation_strategies or [item[0] for item in ABLATION_CONFIGS]
-            if args.ablation else [args.prompt_strategy]
-        )
-        if any(strategy.startswith("few_shot_") for strategy in strategies):
-            parser.error(
-                "Few-shot prompting is not supported for Qiskit HumanEval; "
-                "choose zero_shot or chain_of_thought"
-            )
     output_dir = Path(args.output)
     if not args.dry_run:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1266,17 +846,11 @@ def main():
         vary_temperature=args.temperature is None,
     )
     if args.parallel is not None:
-        if args.ablation:
-            run_ablation_study(models_to_run, models, args, output_dir)
-            return
-        prompt = PromptConfig(
-            PromptStrategy(args.prompt_strategy), (args.system_prompt or ["default"])[0]
-        )
         with ProcessPoolExecutor(max_workers=args.parallel or len(selected)) as executor:
             futures = [
                 executor.submit(
                     run_single_model_benchmark, name, models[name], dataset, output_dir,
-                    args.categories, args.task_ids, not args.quiet, None, prompt, run_config,
+                    args.categories, args.task_ids, not args.quiet, None, None, run_config,
                 )
                 for name in models_to_run
             ]
@@ -1285,25 +859,13 @@ def main():
                 print(f"{name}: {rate:.1%} -> {output}")
         return
 
-    if args.ablation:
-        configs = [
-            item for item in ABLATION_CONFIGS
-            if not args.ablation_strategies or item[0] in args.ablation_strategies
-        ]
-        jobs = [
-            (replace(variants[0], system_prompt=system), strategy, desc)
-            for strategy, system, desc in configs
-        ]
-    else:
-        jobs = [(variant, args.prompt_strategy, "") for variant in variants]
-
     if args.dry_run:
         warmups = sum(c.provider == ProviderType.LOCAL for c in selected)
         print(f"Models (sequential): {', '.join(models_to_run)}")
         print(f"Dataset: {dataset_info.name} (sha256: {dataset_info.sha256})")
-        print(f"Variants per model: {len(jobs)}")
+        print(f"Variants per model: {len(variants)}")
         print(f"Tasks per variant: {len(tasks)}; warm-up requests: {warmups}")
-        planned = len(jobs) * len(tasks) * args.num_runs * len(selected) + warmups
+        planned = len(variants) * len(tasks) * args.num_runs * len(selected) + warmups
         print(f"Planned API requests: {planned}")
         for name in models_to_run:
             model = models[name]
@@ -1312,18 +874,16 @@ def main():
                 f"  {name}: {model.provider.value}/{model.model_id}{target} "
                 f"concurrency={args.concurrency or model.concurrency}"
             )
-            for variant, strategy, _ in jobs:
-                effective_model, effective_prompt = apply_variant(model, PromptConfig(), variant)
+            for variant in variants:
+                effective_model, _ = apply_variant(model, PromptConfig(), variant)
                 print(
                     f"    {variant.label or 'default'}: temperature={effective_model.temperature}, "
-                    f"reasoning_effort={effective_model.reasoning_effort}, "
-                    f"system_prompt={effective_prompt.system_prompt}, strategy={strategy}"
+                    f"reasoning_effort={effective_model.reasoning_effort}"
                 )
         return
 
     failures: dict[str, str] = {}
     summary: list[tuple[str, str, float, Path]] = []
-    ablation_rows = []
     for model_name in models_to_run:
         model_config = models[model_name]
         print(f"\n=== Model {model_name} ({model_config.model_id}) ===", flush=True)
@@ -1345,17 +905,14 @@ def main():
                 failures[model_name] = f"Warm-up failed: {error}"
                 print(f"{model_name}: {failures[model_name]}", file=sys.stderr, flush=True)
                 continue
-        model_results = []
         concurrency = args.concurrency or model_config.concurrency
         limiter = threading.BoundedSemaphore(concurrency)
         print(f"Concurrency: {concurrency}", flush=True)
-        with ThreadPoolExecutor(max_workers=min(concurrency, len(jobs))) as executor:
+        with ThreadPoolExecutor(max_workers=min(concurrency, len(variants))) as executor:
             pending = {}
-            for variant, strategy, description in jobs:
-                model, prompt = apply_variant(
-                    model_config, PromptConfig(strategy=PromptStrategy(strategy)), variant,
-                )
-                label = f"{strategy}_{variant.label}" if args.ablation else variant.label
+            for variant in variants:
+                model, prompt = apply_variant(model_config, PromptConfig(), variant)
+                label = variant.label
                 config = BenchmarkConfig(
                     model=model, prompt=prompt, dataset_path=dataset, output_dir=output_dir,
                     categories=args.categories, task_ids=args.task_ids, verbose=not args.quiet,
@@ -1368,9 +925,9 @@ def main():
                     _run_variant, model_name, config, variant, warmup_ms, args.debug,
                     concurrency, limiter,
                 )
-                pending[future] = label, prompt, description
+                pending[future] = label
             for future in as_completed(pending):
-                label, prompt, desc = pending[future]
+                label = pending[future]
                 try:
                     results, output = future.result()
                 except (RuntimeError, ValueError, OSError, ImportError) as error:
@@ -1379,31 +936,10 @@ def main():
                     print(f"{name}: FAILED: {error}", file=sys.stderr, flush=True)
                     continue
                 summary.append((model_name, label or "default", results.pass_rate, output))
-                if args.ablation:
-                    model_results.append({
-                        "strategy": prompt.strategy.value, "system_prompt": prompt.system_prompt,
-                        "description": desc, "pass_rate": results.pass_rate,
-                        "passed": results.passed_tasks, "total": results.completed_tasks,
-                        "output_file": str(output),
-                    })
-        if args.ablation:
-            ablation_rows.append({
-                "model": model_name, "model_id": model_config.model_id, "results": model_results,
-            })
 
     print("\nBenchmark summary")
     for model_name, label, pass_rate, output_file in summary:
         print(f"  {model_name} [{label}]: {pass_rate:.1%} -> {output_file}")
-    if args.ablation:
-        path = output_dir / f"ablation_summary_{datetime.now():%Y%m%d_%H%M%S_%f}.json"
-        with path.open("w", encoding="utf-8") as stream:
-            json.dump({
-                "models": models_to_run, "results": ablation_rows,
-                "configurations": [
-                    {"strategy": s, "system_prompt": p, "description": d} for s, p, d in configs
-                ],
-            }, stream, indent=2)
-        print(f"Ablation summary saved to: {path}")
     if failures:
         print("Failed models/variants:")
         for model_name, error in failures.items():

@@ -70,64 +70,22 @@ class ModelConfig:
                 self.api_key = os.environ.get(env_var)
 
 
-class PromptStrategy(Enum):
-    """Prompting strategies for evaluation."""
-
-    ZERO_SHOT = "zero_shot"
-    FEW_SHOT_1 = "few_shot_1"
-    FEW_SHOT_3 = "few_shot_3"
-    FEW_SHOT_5 = "few_shot_5"
-    CHAIN_OF_THOUGHT = "chain_of_thought"
-
-
-# Default system prompts
-SYSTEM_PROMPTS = {
-    "default": """You are an expert quantum computing programmer specializing in Qiskit.
+SYSTEM_PROMPT = """You are an expert quantum computing programmer specializing in Qiskit.
 Your task is to implement quantum computing functions using Qiskit.
 Provide ONLY the Python code implementation, no explanations.
-The code should be complete and ready to execute.""",
-
-    "minimal": """Implement the following Qiskit function. Output only Python code.""",
-
-    "detailed": """You are an expert quantum computing programmer with deep knowledge of Qiskit, quantum algorithms, and quantum mechanics.
-
-Your task is to implement quantum computing functions using Qiskit (version 2.0+).
-
-Requirements:
-- Use standard Qiskit imports (QuantumCircuit, QuantumRegister, etc.)
-- Implement the exact function signature provided
-- Return the modified QuantumCircuit
-- Use appropriate quantum gates from qiskit.circuit.library if needed
-
-Provide ONLY the Python code implementation, no explanations or markdown.""",
-
-    "chain_of_thought": """You are an expert quantum computing programmer specializing in Qiskit.
-Your task is to implement quantum computing functions using Qiskit.
-
-First, briefly think through the quantum operations needed, then provide the implementation.
-Format your response as:
-THINKING: <your reasoning>
-CODE:
-```python
-<your code>
-```""",
-}
+The code should be complete and ready to execute."""
 
 
 @dataclass
 class PromptConfig:
-    """Configuration for prompting strategy."""
+    """System prompt configuration: the fixed base prompt plus optional instructions."""
 
-    strategy: PromptStrategy = PromptStrategy.ZERO_SHOT
-    system_prompt: str = "default"  # key in SYSTEM_PROMPTS or custom string
-    few_shot_examples: Optional[list[dict]] = None  # For few-shot, list of {prompt, solution}
-    include_imports: bool = False  # Whether to include common imports in prompt
     instructions: Optional[str] = None  # Markdown text appended to the system prompt
     instructions_source: Optional[str] = None  # Display name of the instructions file
 
     def get_system_prompt(self) -> str:
         """Get the actual system prompt string, including injected instructions."""
-        base = SYSTEM_PROMPTS.get(self.system_prompt, self.system_prompt)
+        base = SYSTEM_PROMPT
         if not self.instructions:
             return base
         source = f" (from {self.instructions_source})" if self.instructions_source else ""

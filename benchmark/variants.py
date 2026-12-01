@@ -1,8 +1,8 @@
 """Run variants: the settings that can be swept for a single model.
 
-A variant is one combination of temperature, reasoning effort, injected instructions
-and system prompt. Axes that were not requested stay unset, so the model config and the
-prompt config decide and the variant contributes nothing to the label.
+A variant is one combination of temperature, reasoning effort and injected instructions.
+Axes that were not requested stay unset, so the model config and the prompt config decide
+and the variant contributes nothing to the label.
 """
 
 import hashlib
@@ -32,7 +32,6 @@ class Variant:
     temperature: Optional[float] = None
     reasoning_effort: Optional[str] = None
     instructions: Optional[Instructions] = None
-    system_prompt: Optional[str] = None
 
     @property
     def label(self) -> str:
@@ -45,8 +44,6 @@ class Variant:
         if self.instructions is not None:
             suffix = f"-{self.instructions.sha256[:8]}" if self.instructions.sha256 else ""
             parts.append(f"instr-{self.instructions.name}{suffix}")
-        if self.system_prompt is not None:
-            parts.append(f"sys-{self.system_prompt}")
         return "_".join(parts)
 
 
@@ -102,14 +99,12 @@ def build_variants(
     temperatures: Optional[Sequence[float]] = None,
     reasoning_efforts: Optional[Sequence[str]] = None,
     instructions: Optional[Sequence[Instructions]] = None,
-    system_prompts: Optional[Sequence[str]] = None,
 ) -> list[Variant]:
     """Cross product of the requested axes; an axis that is None or empty is left unset."""
     axes = [
         _unique(temperatures),
         _unique(reasoning_efforts),
         _unique(instructions),
-        _unique(system_prompts),
     ]
     return [Variant(*combo) for combo in itertools.product(*axes)]
 
@@ -125,8 +120,6 @@ def apply_variant(
         model_updates["reasoning_effort"] = variant.reasoning_effort
 
     prompt_updates = {}
-    if variant.system_prompt is not None:
-        prompt_updates["system_prompt"] = variant.system_prompt
     if variant.instructions is not None:
         prompt_updates["instructions"] = variant.instructions.text
         prompt_updates["instructions_source"] = (

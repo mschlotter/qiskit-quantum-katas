@@ -263,8 +263,6 @@ class BenchmarkReport:
     total_output_tokens: int
     error_breakdown: dict[str, int]
     stats: Optional[StatisticalMetrics] = None
-    prompt_strategy: Optional[str] = None
-    system_prompt: Optional[str] = None
     num_runs: int = 1
     variant: Optional[str] = None
     dataset: Optional[str] = None

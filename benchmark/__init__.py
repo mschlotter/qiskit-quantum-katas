@@ -1,12 +1,11 @@
 """Quantum Katas Benchmark - Evaluate LLMs on quantum computing tasks."""
 
 from .config import (
-    SYSTEM_PROMPTS,
+    SYSTEM_PROMPT,
     BenchmarkConfig,
     EvaluationConfig,
     ModelConfig,
     PromptConfig,
-    PromptStrategy,
     ProviderType,
     RunConfig,
     get_model_config,
@@ -59,9 +58,8 @@ __all__ = [
     "ModelConfig",
     "ProviderType",
     "PromptConfig",
-    "PromptStrategy",
     "RunConfig",
-    "SYSTEM_PROMPTS",
+    "SYSTEM_PROMPT",
     "get_model_config",
     "load_models_from_json",
     # Models

@@ -4,14 +4,14 @@ Agent-facing guide for this repo. User-facing docs: [README.md](README.md). Data
 
 ## What this repo is
 
-Benchmark harness that evaluates LLMs on 350 Qiskit-translated Quantum Katas tasks across 26 categories. Dataset is JSONL; harness runs each task's generated code against a paired test function and scores pass/fail with optional multi-run aggregation and prompting ablations.
+Benchmark harness that evaluates LLMs on 350 Qiskit-translated Quantum Katas tasks across 26 categories. Dataset is JSONL; harness runs each task's generated code against a paired test function and scores pass/fail with optional multi-run aggregation. Prompts are zero-shot with one fixed system prompt plus optional instruction files.
 
 ## Layout
 
 - [benchmark/](benchmark/) — harness package (installed as `benchmark`)
-  - [config.py](benchmark/config.py) — `ModelConfig`, `ProviderType`, `PromptStrategy`, `SYSTEM_PROMPTS`, JSON model loading
+  - [config.py](benchmark/config.py) — `ModelConfig`, `ProviderType`, `SYSTEM_PROMPT`, JSON model loading
   - [models.py](benchmark/models.py) — clients for direct cloud APIs and local OpenAI-compatible APIs
-  - [runner.py](benchmark/runner.py) — `BenchmarkRunner`, ablation orchestration, `qk-benchmark` CLI (`main()`)
+  - [runner.py](benchmark/runner.py) — `BenchmarkRunner`, `qk-benchmark` CLI (`main()`)
   - [variants.py](benchmark/variants.py) — per-model setting sweeps and instruction-file injection
   - [endpoints.py](benchmark/endpoints.py) — local endpoint URL normalization and model discovery
   - [evaluator.py](benchmark/evaluator.py) — code extraction + test execution with a timeout
@@ -37,7 +37,6 @@ uv run qk-benchmark --list-models spark              # list Spark models
 uv run qk-benchmark --list-models cloud              # list cloud examples
 uv run qk-benchmark --model claude-sonnet-4.6       # full 350-task run
 uv run qk-benchmark --model X --task-ids BasicGates/1.1  # single task (fast iteration)
-uv run qk-benchmark --model X --ablation --num-runs 3    # 7-config ablation x 3 runs
 uv run qk-benchmark --all                            # all configured models sequentially
 uv run qk-benchmark --config models.spark.json --all # local Spark models (sequential)
 uv run qk-benchmark --config models.spark.json --all --dry-run
@@ -64,7 +63,7 @@ Dataset validation: skill `/validate-dataset` (runs every canonical solution aga
 - **Custom `headers` in model config**: values are env-var *names*, resolved at request time (see README "Custom Headers").
 - **Aggregation** (`--aggregate`): `majority` (default, >50%), `any` (pass@k), `all` (strict).
 - **Temperatures** per model live in its registry; some reasoning models require `temperature=1.0` — don't silently normalize.
-- **Parallel ablation**: each model runs its full 7-config ablation in its own worker process. Don't assume shared state.
+- **`--parallel`** runs each hosted model in its own worker process. Don't assume shared state.
 - **Results are append-safe via checkpoints** — `checkpoint_<model>.json` / `checkpoint_<vendor>/` enables resume. Delete to force rerun; otherwise completed tasks are skipped.
 - **Evaluator sandboxing** uses `multiprocessing` with captured stdout — don't replace with `exec()` in-process, you'll leak state between tasks.
 

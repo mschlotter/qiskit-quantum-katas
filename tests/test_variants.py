@@ -61,16 +61,15 @@ def test_variant_cross_product_and_config_precedence(tmp_path):
         temperature=0.6,
         reasoning_effort="medium",
     )
-    original_prompt = PromptConfig(system_prompt="default")
+    original_prompt = PromptConfig()
     variants = build_variants(
         temperatures=[0.1, 0.2],
         reasoning_efforts=["low", "high"],
         instructions=[Instructions("none"), instruction],
-        system_prompts=["default", "minimal"],
     )
 
-    assert len(variants) == 16
-    assert variants[0].label == "temp0.1_reasoning-low_instr-none_sys-default"
+    assert len(variants) == 8
+    assert variants[0].label == "temp0.1_reasoning-low_instr-none"
     modified_model, modified_prompt = apply_variant(
         original_model,
         original_prompt,

@@ -155,25 +155,6 @@ def test_human_eval_can_check_returned_qiskit_objects(expression, assertion):
     assert evaluate_solution(solution, test, "answer", test_style="human_eval").passed
 
 
-@pytest.mark.parametrize("args", [
-    ["--prompt-strategy", "few_shot_1"],
-    ["--ablation"],
-    ["--ablation", "--ablation-strategies", "zero_shot", "few_shot_3"],
-])
-def test_cli_rejects_few_shot_human_eval(human_rows, tmp_path, monkeypatch, capsys, args):
-    path = write_rows(tmp_path, human_rows)
-    registry = tmp_path / "models.json"
-    registry.write_text(json.dumps({"m": {"provider": "local", "model_id": "m"}}))
-    monkeypatch.setattr(sys, "argv", [
-        "qk-benchmark", "--config", str(registry), "--model", "m",
-        "--dataset", str(path), "--dry-run", *args,
-    ])
-    with pytest.raises(SystemExit) as exc:
-        main()
-    assert exc.value.code == 2
-    assert "Few-shot prompting is not supported" in capsys.readouterr().err
-
-
 def test_report_distinguishes_datasets_and_old_results():
     def report(name=None, digest=None):
         return generate_report({

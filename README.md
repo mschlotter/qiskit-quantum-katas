@@ -69,15 +69,13 @@ For both, the runner asks the model for complete executable Python code.
 
 Limitations:
 
-- Few-shot strategies are not supported for these datasets.
-  An ablation must select non-few-shot strategies, for example `--ablation --ablation-strategies zero_shot chain_of_thought`.
 - Some tasks require Graphviz or IBM Quantum credentials and may call remote IBM services; others are platform-sensitive or use random sampling.
 - All selected tasks run, including those upstream excludes from CI.
   Missing packages, Graphviz, credentials, or service failures are reported as errors rather than skipped.
 - Only use trusted datasets: their tests execute Python code, and process isolation is not an operating-system sandbox.
 
 Results record the dataset name and SHA-256 hash.
-Use separate output directories, and compare results only for the same dataset, task selection and prompting strategy.
+Use separate output directories, and compare results only for the same dataset, task selection and instructions.
 The comparison report labels dataset versions and warns when dataset identities differ or are missing from older results.
 
 ## Run the benchmark
@@ -191,7 +189,7 @@ The full settings and instruction hash remain in the JSON.
 Existing results keep their original names.
 Partial progress is periodically written to checkpoint files.
 Checkpoints are not resumable.
-Checkpoints and ablation summary files are excluded from comparisons.
+Checkpoints and summary files from older ablation runs are excluded from comparisons.
 
 ### Compare results
 
@@ -267,7 +265,7 @@ uv run qk-benchmark --config models.spark.json --model qwen3.8-flash-next \
 
 Reasoning levels are server/model-specific; the runner sends the requested value as-is.
 A server may reject unsupported levels.
-Other settings are `--max-tokens N`, `--timeout SEC`, `--num-runs N` (with `--aggregate MODE`), `--prompt-strategy NAME` and `--system-prompt NAME...`.
+Other settings are `--max-tokens N`, `--timeout SEC` and `--num-runs N` (with `--aggregate MODE`).
 
 A local model receives one warm-up request before its variants.
 `--load-timeout` controls how long the client waits for that warm-up.
@@ -289,7 +287,8 @@ If a local request fails, queued tasks of that variant are cancelled and a check
 
 ### Instructions
 
-Markdown files passed to `--instructions` (`-i`) are appended to the system prompt, for example an `AGENTS.md`.
+Every task is sent zero-shot with the same system prompt, `SYSTEM_PROMPT` in [benchmark/config.py](benchmark/config.py).
+Markdown files passed to `--instructions` (`-i`) are appended to it, for example an `AGENTS.md`.
 Multiple instruction files are separate variants.
 Include `none` to compare against the original prompt:
 
@@ -300,17 +299,6 @@ uv run qk-benchmark --config models.spark.json --model qwen3.8-flash-next \
 ```
 
 The instruction file name and a short hash appear in the result file name.
-
-### Prompt ablations
-
-`--ablation` runs seven configurations: three zero-shot variants, three few-shot variants, and one chain-of-thought variant.
-The zero-shot variants use the default, minimal, and detailed system prompts.
-The few-shot variants use the default system prompt with 1, 3, or 5 examples.
-The chain-of-thought variant uses its own system prompt.
-Use `--ablation-strategies` to select strategy names such as `zero_shot` or `chain_of_thought`; selecting `zero_shot` runs all three zero-shot variants.
-
-The full system prompt text is defined in [benchmark/config.py](benchmark/config.py) under `SYSTEM_PROMPTS`.
-The ablation combinations and their descriptions are listed in [benchmark/runner.py](benchmark/runner.py) under `ABLATION_CONFIGS`.
 
 ## Commands and switches
 
@@ -347,8 +335,6 @@ Other switches:
 | `--max-tokens N` | Override the model's output-token limit |
 | `--timeout SEC` / `--load-timeout SEC` | Set request or local warm-up timeout |
 | `--num-runs N` / `--aggregate MODE` | Repeat tasks and choose an aggregation mode |
-| `--prompt-strategy NAME` / `--system-prompt NAME...` | Select or sweep prompt styles |
-| `--ablation [--ablation-strategies NAME...]` | Run selected built-in prompt ablations |
 | `--parallel [N]` / `-p` | Parallel hosted models only; not for local models or sweeps |
 
 ### `qk-compare`

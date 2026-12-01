@@ -205,6 +205,10 @@ uv run qk-compare --results-dir results/spark-smoke \
 ```
 
 Comparison reports include overall pass rates, confidence intervals, latency, and per-category scores.
+Model names are shortened to 20 characters; full names are listed below when shortened.
+The `Dataset` and `Flags` columns show the dataset and run variant, for example `(katas-e4f2)` and `[t-0.2_i-AGENTS-3e6f]`.
+Average latency includes the recorded concurrency in parentheses, for example `28774ms (8x)`; older results without concurrency omit it.
+The category table stacks model, dataset, and flags in terminal output and in Markdown header cells.
 Add `--no-categories` to omit the per-category table.
 `qk-compare` reads result JSON files directly inside the selected folder, not nested folders.
 

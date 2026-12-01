@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -267,6 +268,7 @@ class BenchmarkReport:
     variant: Optional[str] = None
     dataset: Optional[str] = None
     dataset_sha256: Optional[str] = None
+    concurrency: Optional[int] = None
 
     @property
     def display_name(self) -> str:
@@ -376,6 +378,7 @@ def generate_report(results: dict, include_stats: bool = True) -> BenchmarkRepor
         variant=run_settings.get("variant"),
         dataset=run_settings.get("dataset"),
         dataset_sha256=run_settings.get("dataset_sha256"),
+        concurrency=run_settings.get("concurrency"),
         stats=overall_stats,
     )
 
@@ -481,10 +484,81 @@ def save_report(
         f.write(content)
 
 
+def _format_table(
+    headers: list[str], rows: list[list[str]], *,
+    extra_headers: Optional[list[list[str]]] = None,
+) -> list[str]:
+    header_rows = [headers, *(extra_headers or [])]
+    all_rows = [*header_rows, *rows]
+    widths = [
+        max(len(row[i]) for row in all_rows)
+        for i in range(len(headers))
+    ]
+
+    def format_row(row: list[str]) -> str:
+        return "| " + " | ".join(cell.ljust(width) for cell, width in zip(row, widths)) + " |"
+
+    return [
+        *(format_row(row) for row in header_rows),
+        "|" + "|".join("-" * (width + 2) for width in widths) + "|",
+        *(format_row(row) for row in rows),
+    ]
+
+
+def _comparison_model_names(reports: list[BenchmarkReport]) -> dict[str, str]:
+    model_ids = sorted({report.model_id for report in reports})
+    names = {model_id: model_id for model_id in model_ids if len(model_id) <= 20}
+    used = set(names.values())
+    for model_id in model_ids:
+        if model_id in names:
+            continue
+        name = model_id[:17] + "..."
+        number = 2
+        while name in used:
+            suffix = f"~{number}"
+            name = model_id[:20 - len(suffix)] + suffix
+            number += 1
+        names[model_id] = name
+        used.add(name)
+    return names
+
+
+def _comparison_name(model_name: str) -> str:
+    return f"{model_name:<20}"
+
+
+def _comparison_tags(report: BenchmarkReport) -> tuple[str, str]:
+    dataset_tag = ""
+    flags_tag = ""
+    if report.dataset and report.dataset_sha256:
+        dataset = {
+            "qiskit_quantumkatas": "katas",
+            "qiskit-humaneval-standard": "hevl1",
+            "qiskit-humaneval-hard": "hevl2",
+        }.get(report.dataset, report.dataset)
+        dataset_tag = f"({dataset}-{report.dataset_sha256[:4]})"
+    if report.variant:
+        parts = []
+        for part in report.variant.split("_"):
+            if part.startswith("temp"):
+                part = f"t-{part[4:]}"
+            elif part.startswith("reasoning-"):
+                part = f"r-{part[10:]}"
+            elif part.startswith("instr-"):
+                part = f"i-{part[6:]}"
+            if part.startswith("i-"):
+                part = re.sub(r"-([0-9a-f]{4})[0-9a-f]{4}$", r"-\1", part)
+            parts.append(part)
+        flags_tag = f"[{'_'.join(parts)}]"
+    return dataset_tag, flags_tag
+
+
 def compare_reports(
     reports: list[BenchmarkReport],
     include_categories: bool = False,
     include_ci: bool = True,
+    *,
+    terminal: bool = False,
 ) -> str:
     """Generate comparison table for multiple reports.
 
@@ -492,6 +566,7 @@ def compare_reports(
         reports: List of benchmark reports to compare
         include_categories: Include per-category breakdown
         include_ci: Include 95% confidence intervals
+        terminal: Format category headers as separate terminal rows instead of Markdown
     """
     lines = [
         "# Model Comparison",
@@ -508,29 +583,31 @@ def compare_reports(
         ])
     lines.extend(["## Overall Results", ""])
 
+    model_names = _comparison_model_names(reports)
+    headers = ["Model", "Pass Rate"]
     if include_ci:
-        lines.extend([
-            "| Model | Pass Rate | 95% CI | Passed | Failed | Errors | Avg Latency |",
-            "|-------|-----------|--------|--------|--------|--------|-------------|",
-        ])
-    else:
-        lines.extend([
-            "| Model | Pass Rate | Passed | Failed | Errors | Avg Latency |",
-            "|-------|-----------|--------|--------|--------|-------------|",
-        ])
-
+        headers.append("95% CI")
+    headers.extend(["Passed", "Failed", "Errors", "Avg Latency", "Dataset", "Flags"])
+    rows = []
     for report in sorted(reports, key=lambda r: -r.pass_rate):
-        if include_ci and report.stats:
-            ci_str = f"[{report.stats.ci_lower:.1%}, {report.stats.ci_upper:.1%}]"
-            lines.append(
-                f"| {report.display_name} | {report.pass_rate:.1%} | {ci_str} | {report.passed} | "
-                f"{report.failed} | {report.errors} | {report.avg_latency_ms:.0f}ms |"
+        row = [_comparison_name(model_names[report.model_id]), f"{report.pass_rate:.1%}"]
+        if include_ci:
+            row.append(
+                f"[{report.stats.ci_lower:.1%}, {report.stats.ci_upper:.1%}]"
+                if report.stats else "-"
             )
-        else:
-            lines.append(
-                f"| {report.display_name} | {report.pass_rate:.1%} | {report.passed} | "
-                f"{report.failed} | {report.errors} | {report.avg_latency_ms:.0f}ms |"
-            )
+        latency = f"{report.avg_latency_ms:.0f}ms"
+        if report.concurrency is not None:
+            latency += f" ({report.concurrency}x)"
+        row.extend([
+            str(report.passed),
+            str(report.failed),
+            str(report.errors),
+            latency,
+            *_comparison_tags(report),
+        ])
+        rows.append(row)
+    lines.extend(_format_table(headers, rows))
 
     if include_categories and reports:
         # Get all categories across all reports
@@ -545,26 +622,36 @@ def compare_reports(
             "",
         ])
 
-        # Header row with model names
-        header = "| Category |"
-        separator = "|----------|"
-        for report in sorted(reports, key=lambda r: r.display_name):
-            header += f" {report.display_name} |"
-            separator += "------------|"
-
-        lines.append(header)
-        lines.append(separator)
-
-        # Data rows
+        sorted_reports = sorted(reports, key=lambda r: r.display_name)
+        tags = [_comparison_tags(report) for report in sorted_reports]
+        if terminal:
+            headers = ["Category"] + [model_names[report.model_id] for report in sorted_reports]
+            extra_headers = [
+                [""] + [dataset or "-" for dataset, _ in tags],
+                [""] + [flags or "-" for _, flags in tags],
+            ]
+        else:
+            headers = ["Category<br><br>"] + [
+                f"{model_names[report.model_id]}<br>{dataset or '-'}<br>{flags or '-'}"
+                for report, (dataset, flags) in zip(sorted_reports, tags)
+            ]
+            extra_headers = None
+        rows = []
         for cat_name in sorted(all_categories):
-            row = f"| {cat_name} |"
-            for report in sorted(reports, key=lambda r: r.display_name):
+            row = [cat_name]
+            for report in sorted_reports:
                 cat_stats = next((c for c in report.categories if c.name == cat_name), None)
                 if cat_stats:
-                    row += f" {cat_stats.pass_rate:.0%} ({cat_stats.passed}/{cat_stats.total}) |"
+                    row.append(f"{cat_stats.pass_rate:.0%} ({cat_stats.passed}/{cat_stats.total})")
                 else:
-                    row += " - |"
-            lines.append(row)
+                    row.append("-")
+            rows.append(row)
+        lines.extend(_format_table(headers, rows, extra_headers=extra_headers))
+
+    shortened = [(name, model_id) for model_id, name in model_names.items() if name != model_id]
+    if shortened:
+        lines.extend(["", "Full model names:", ""])
+        lines.extend(f"- `{name}`: `{model_id}`" for name, model_id in shortened)
 
     return "\n".join(lines)
 
@@ -729,7 +816,11 @@ def main():
         sys.exit(1)
 
     reports = [generate_report(data) for _, data in all_results]
-    comparison = compare_reports(reports, include_categories=not args.no_categories)
+    comparison = compare_reports(
+        reports,
+        include_categories=not args.no_categories,
+        terminal=not args.output and sys.stdout.isatty(),
+    )
 
     if args.output:
         output_path = Path(args.output)

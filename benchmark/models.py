@@ -1,5 +1,6 @@
 """LLM provider implementations for quantum katas benchmark."""
 
+import random
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -14,8 +15,10 @@ X_CALLER = "quantum-katas-benchmark"
 
 # Retry configuration
 DEFAULT_MAX_RETRIES = 3
+DEFAULT_RATE_LIMIT_MAX_RETRIES = 8
 DEFAULT_RETRY_DELAY = 1.0  # seconds
 DEFAULT_RETRY_MULTIPLIER = 2.0  # exponential backoff multiplier
+DEFAULT_MAX_RETRY_DELAY = 60.0  # seconds
 
 
 def resolve_header_value(value: str) -> str:
@@ -30,12 +33,18 @@ def resolve_header_value(value: str) -> str:
         return env_value
     return value
 
-# Error patterns that trigger retries
-RETRYABLE_ERROR_PATTERNS = [
+RATE_LIMIT_ERROR_PATTERNS = [
     "rate limit",
     "rate_limit",
+    "ratelimit",
     "429",
     "too many requests",
+    "throttling",
+]
+
+# Error patterns that trigger retries
+RETRYABLE_ERROR_PATTERNS = [
+    *RATE_LIMIT_ERROR_PATTERNS,
     "overloaded",
     "capacity",
     "500",
@@ -51,6 +60,12 @@ RETRYABLE_ERROR_PATTERNS = [
     "connection error",
     "connection reset",
 ]
+
+
+def is_rate_limit_error(error: str) -> bool:
+    """Check if an error message indicates rate limiting / throttling (HTTP 429)."""
+    error_lower = error.lower()
+    return any(pattern in error_lower for pattern in RATE_LIMIT_ERROR_PATTERNS)
 
 
 def is_retryable_error(error: str) -> bool:
@@ -87,11 +102,15 @@ class Provider(ABC):
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_delay: float = DEFAULT_RETRY_DELAY,
         retry_multiplier: float = DEFAULT_RETRY_MULTIPLIER,
+        rate_limit_max_retries: int = DEFAULT_RATE_LIMIT_MAX_RETRIES,
+        max_retry_delay: float = DEFAULT_MAX_RETRY_DELAY,
     ):
         self.config = config
         self.max_retries = max_retries
         self.retry_delay = retry_delay
         self.retry_multiplier = retry_multiplier
+        self.rate_limit_max_retries = max(max_retries, rate_limit_max_retries)
+        self.max_retry_delay = max_retry_delay
 
     @abstractmethod
     def _generate_impl(self, prompt: str, system_prompt: Optional[str] = None) -> GenerationResult:
@@ -102,8 +121,9 @@ class Provider(ABC):
         """Generate a response with automatic retries for transient errors."""
         last_result = None
         delay = self.retry_delay
+        attempt = 0
 
-        for attempt in range(self.max_retries + 1):
+        while True:
             result = self._generate_impl(prompt, system_prompt)
             result.retries = attempt
 
@@ -111,12 +131,18 @@ class Provider(ABC):
                 return result
 
             last_result = result
+            limit = (
+                self.rate_limit_max_retries
+                if is_rate_limit_error(result.error)
+                else self.max_retries
+            )
+            if attempt >= limit:
+                return last_result
 
-            if attempt < self.max_retries:
-                time.sleep(delay)
-                delay *= self.retry_multiplier
-
-        return last_result
+            sleep_for = min(self.max_retry_delay, delay) * random.uniform(0.5, 1.5)
+            time.sleep(sleep_for)
+            delay = min(self.max_retry_delay, delay * self.retry_multiplier)
+            attempt += 1
 
     @property
     def name(self) -> str:

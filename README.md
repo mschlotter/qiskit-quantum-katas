@@ -33,6 +33,153 @@ The endpoint must expose `/v1/chat/completions`; `/v1/models` is also needed for
 This endpoint is used for all local models.
 It can be overridden per model or per run; see [Use another local server](#use-another-local-server).
 
+## Run the benchmark
+
+### Select models, 
+
+Start with a dry run of one task to preview the selected model and endpoint without sending a completion:
+
+```bash
+uv run qk-benchmark --model qwen3.8-flash-next --task-ids BasicGates/1.1 --dry-run
+```
+
+Remove `--dry-run` to run the task.
+
+### Select models, dataset, concurrency, and output directory
+
+Use `qk-benchmark` to run benchmarks:
+
+```bash
+# Start with a dry run
+uv run qk-benchmark --model qwen3.8-flash-next --dry-run
+
+# Then run a single task 
+uv run qk-benchmark --m qwen3.8-flash-next -o test --task-ids BasicGates/1.1
+
+# Use concurrency to speed up benchmarking runs and specify parameters
+uv run qk-benchmark --m qwen3.8-flash-next -o quantum-katas -x 6 -t 0.2 1
+
+# You can also run a whole model registry
+uv run qk-benchmark --config models.spark.json --all -i AGENTS.md
+```
+If a model is present in exactly one `models.*.json` file, the registry is found automatically by key or exact model ID.
+If it appears in more than one file, select the intended registry explicitly with `--config FILE`.
+To list a registry, use `--list-models spark`, `--list-models cloud`, or `--list-models --config FILE`.
+`--all` also requires `--config FILE` (or `--discover`) so the selected set is explicit.
+
+### Discover models
+
+For a server that supports model listing, discovery reads `/v1/models`:
+
+```bash
+uv run qk-benchmark --discover --all --dry-run
+```
+
+Discovery still makes a request to `/v1/models`; `--dry-run` skips only completion requests.
+
+Add `--config models.spark.json` to combine discovered routes with the Spark registry.
+Use `--exclude MODEL ...` to omit discovered IDs.
+
+### Use another local server
+
+Add a registry file such as `models.my-server.json`:
+
+```json
+{
+  "my-model": {
+    "provider": "local",
+    "model_id": "model-name-from-server",
+    "temperature": 0.2,
+    "max_tokens": 8192,
+    "concurrency": 4
+  }
+}
+```
+
+`concurrency` is optional (default `1`); see [Parallel requests](#parallel-requests).
+
+Set `LOCAL_BASE_URL` to that server.
+For example, use `http://localhost:8080/v1` for llama.cpp or `http://localhost:8000/v1` for vLLM.
+Then run:
+
+```bash
+uv run qk-benchmark --config models.my-server.json --model my-model
+```
+
+The URL can instead be set per model with `base_url`.
+Use `--base-url` to override it for a run; pass a host, `host:port`, or full URL.
+When no port is given, port 4000 is used; `/v1` is added if needed.
+The endpoint is selected in this order: CLI option, model `base_url`, `LOCAL_BASE_URL`, then `http://localhost:4000/v1`.
+
+## Evaluate results
+
+### Compare results
+
+```bash
+# See completed files and their pass rates
+uv run qk-compare --list --results-dir spark-smoke
+
+# Compare all completed results in that folder
+uv run qk-compare --results-dir spark-smoke
+
+# Save a Markdown report
+uv run qk-compare --results-dir spark-smoke --output report.md
+```
+
+Comparison reports include overall pass rates, confidence intervals, latency, and per-category scores.
+Model names are shortened to 20 characters; full names are listed below when shortened.
+The `Dataset` and `Flags` columns show the dataset and run variant, for example `(katas-e4f2)` and `[t-0.2_i-AGENTS-3e6f]`.
+Average latency includes the recorded concurrency in parentheses, for example `28774ms (8x)`; older results without concurrency omit it.
+The category table stacks model, dataset, and flags in terminal output and in Markdown header cells.
+Add `--no-categories` to omit the per-category table.
+`qk-compare` reads result JSON files directly inside the selected folder, not nested folders.
+
+### Result files
+
+Completed result files use this naming format: `model__t-0.6_r-medium_i-AGENTS-3e6f_YYYYMMDD_HHMMSS.json`.
+
+- `t` is the configured temperature.
+- `r` is the reasoning effort (or `none`).
+- `i` is the instruction file name without its extension plus the first four characters of its SHA-256 (or `none`).
+
+Long names are shortened.
+The full settings and instruction hash remain in the JSON.
+Existing results keep their original names.
+Partial progress is periodically written to checkpoint files.
+Pass `--resume` to continue an interrupted run from matching `checkpoint_<model>.json` files in `--output` (completed tasks are skipped; dataset, model, and variant settings must match).
+Checkpoints also include completed in-flight tasks when a run stops and are updated at the end of a successful run.
+Resume validates the full prompt, generation settings, and evaluation timeout.
+Request timeout and concurrency may change on resume.
+Older checkpoints without the required compatibility fields are rejected rather than silently mixing results; start a fresh run in a new output directory.
+Checkpoints and summary files from older ablation runs are excluded from comparisons.
+
+### Inspect individual results
+
+Each result JSON includes the run settings and, for each task, the generated response and evaluation details.
+With `jq`, list failed tasks and their errors:
+
+```bash
+result_file=results/spark-smoke/RESULT_FILE.json
+
+jq -r '.results[] | select(.evaluation.passed == false) |
+  "\(.task_id): \(.evaluation.error_message // "Incorrect solution")"' \
+  "$result_file"
+```
+
+Replace `RESULT_FILE.json` with a completed result filename shown by `qk-compare --list`.
+
+To print the model's generated code for failed tasks:
+
+```bash
+jq -r '.results[] | select(.evaluation.passed == false) |
+  "### \(.task_id)\n\(.generation.content)\n"' \
+  "$result_file"
+```
+
+Incorrect solutions count as failures.
+Generation and evaluation errors are reported separately.
+Use `--debug` during a run to print raw responses for failed tasks.
+
 ## Datasets
 
 | Dataset | Tasks | Source | Select with |
@@ -85,170 +232,6 @@ Results record the dataset name and SHA-256 hash.
 Use separate output directories, and compare results only for the same dataset, task selection and instructions.
 The comparison report labels dataset versions and warns when dataset identities differ or are missing from older results.
 
-## Run the benchmark
-
-### Preview with a dry run
-
-Start with a dry run of one task to preview the selected model and endpoint without sending a completion:
-
-```bash
-uv run qk-benchmark --config models.spark.json --model qwen3.8-flash-next \
-  --task-ids BasicGates/1.1 --dry-run
-```
-
-Remove `--dry-run` to run the task.
-
-### Run a model registry
-
-A registry (`models.*.json`) lists models and their run defaults.
-The included Spark registry has the seven local Spark routes:
-
-```bash
-uv run qk-benchmark --list-models spark
-uv run qk-benchmark --config models.spark.json --all --dry-run
-uv run qk-benchmark --config models.spark.json --all
-```
-
-Models in a registry run one at a time, so local models never compete for memory.
-Spark defaults to temperature `0.6` and reasoning effort `medium`; see [Settings](#settings) to override them.
-
-### Use another local server
-
-Add a registry file such as `models.my-server.json`:
-
-```json
-{
-  "my-model": {
-    "provider": "local",
-    "model_id": "model-name-from-server",
-    "temperature": 0.2,
-    "max_tokens": 8192,
-    "concurrency": 4
-  }
-}
-```
-
-`concurrency` is optional (default `1`); see [Parallel requests](#parallel-requests).
-
-Set `LOCAL_BASE_URL` to that server.
-For example, use `http://localhost:8080/v1` for llama.cpp or `http://localhost:8000/v1` for vLLM.
-Then run:
-
-```bash
-uv run qk-benchmark --config models.my-server.json --model my-model
-```
-
-The URL can instead be set per model with `base_url`.
-Use `--base-url` to override it for a run; pass a host, `host:port`, or full URL.
-When no port is given, port 4000 is used; `/v1` is added if needed.
-The endpoint is selected in this order: CLI option, model `base_url`, `LOCAL_BASE_URL`, then `http://localhost:4000/v1`.
-
-### Select models
-
-If a model is present in exactly one `models.*.json` file, the registry is found automatically by key or exact model ID:
-
-```bash
-uv run qk-benchmark --model model-name-from-server
-```
-
-If it appears in more than one file, select the intended registry explicitly with `--config FILE`.
-To list a registry, use `--list-models spark`, `--list-models cloud`, or `--list-models --config FILE`.
-`--all` also requires `--config FILE` (or `--discover`) so the selected set is explicit.
-
-### Discover models
-
-For a server that supports model listing, discovery reads `/v1/models`:
-
-```bash
-uv run qk-benchmark --discover --all --dry-run
-```
-
-Discovery still makes a request to `/v1/models`; `--dry-run` skips only completion requests.
-
-Add `--config models.spark.json` to combine discovered routes with the Spark registry.
-Use `--exclude MODEL ...` to omit discovered IDs.
-
-## Evaluate results
-
-### Output directory
-
-Results and checkpoints go to `results/` by default.
-Use `--output DIR` (`-o DIR`) to choose a subfolder of `results/`; absolute paths are used as given.
-Choose a separate output directory for each run or sweep.
-This keeps reports from mixing results from different experiments:
-
-```bash
-uv run qk-benchmark --config models.spark.json --model qwen3.8-flash-next \
-  --task-ids BasicGates/1.1 --output spark-smoke
-```
-
-### Result files
-
-Completed result files use this naming format: `model__t-0.6_r-medium_i-AGENTS-3e6f_YYYYMMDD_HHMMSS.json`.
-
-- `t` is the configured temperature.
-- `r` is the reasoning effort (or `none`).
-- `i` is the instruction file name without its extension plus the first four characters of its SHA-256 (or `none`).
-
-Long names are shortened.
-The full settings and instruction hash remain in the JSON.
-Existing results keep their original names.
-Partial progress is periodically written to checkpoint files.
-Pass `--resume` to continue an interrupted run from matching `checkpoint_<model>.json` files in `--output` (completed tasks are skipped; dataset, model, and variant settings must match).
-Checkpoints also include completed in-flight tasks when a run stops and are updated at the end of a successful run.
-Resume validates the full prompt, generation settings, and evaluation timeout.
-Request timeout and concurrency may change on resume.
-Older checkpoints without the required compatibility fields are rejected rather than silently mixing results; start a fresh run in a new output directory.
-Checkpoints and summary files from older ablation runs are excluded from comparisons.
-
-### Compare results
-
-```bash
-# See completed files and their pass rates
-uv run qk-compare --list --results-dir spark-smoke
-
-# Compare all completed results in that folder
-uv run qk-compare --results-dir spark-smoke
-
-# Save a Markdown report
-uv run qk-compare --results-dir spark-smoke \
-  --output report.md
-```
-
-Comparison reports include overall pass rates, confidence intervals, latency, and per-category scores.
-Model names are shortened to 20 characters; full names are listed below when shortened.
-The `Dataset` and `Flags` columns show the dataset and run variant, for example `(katas-e4f2)` and `[t-0.2_i-AGENTS-3e6f]`.
-Average latency includes the recorded concurrency in parentheses, for example `28774ms (8x)`; older results without concurrency omit it.
-The category table stacks model, dataset, and flags in terminal output and in Markdown header cells.
-Add `--no-categories` to omit the per-category table.
-`qk-compare` reads result JSON files directly inside the selected folder, not nested folders.
-
-### Inspect individual results
-
-Each result JSON includes the run settings and, for each task, the generated response and evaluation details.
-With `jq`, list failed tasks and their errors:
-
-```bash
-result_file=results/spark-smoke/RESULT_FILE.json
-
-jq -r '.results[] | select(.evaluation.passed == false) |
-  "\(.task_id): \(.evaluation.error_message // "Incorrect solution")"' \
-  "$result_file"
-```
-
-Replace `RESULT_FILE.json` with a completed result filename shown by `qk-compare --list`.
-
-To print the model's generated code for failed tasks:
-
-```bash
-jq -r '.results[] | select(.evaluation.passed == false) |
-  "### \(.task_id)\n\(.generation.content)\n"' \
-  "$result_file"
-```
-
-Incorrect solutions count as failures.
-Generation and evaluation errors are reported separately.
-Use `--debug` during a run to print raw responses for failed tasks.
 
 ## Select tasks, settings, and instructions
 

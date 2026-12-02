@@ -61,7 +61,7 @@ def test_resume_rejects_changed_actual_settings(tmp_path, setting):
     if setting == "prompt":
         benchmark.config.prompt = PromptConfig(instructions="Different instructions")
     elif setting == "evaluation_timeout":
-        benchmark.config.evaluation.timeout_seconds = 60
+        benchmark.config.evaluation.timeout_seconds *= 2
     elif setting == "dataset":
         path = benchmark.config.dataset_path
         path.write_text(path.read_text().replace('"prompt": "prompt"', '"prompt": "changed"'))

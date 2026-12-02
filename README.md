@@ -54,10 +54,10 @@ Use `qk-benchmark` to run benchmarks:
 uv run qk-benchmark --model qwen3.8-flash-next --dry-run
 
 # Then run a single task 
-uv run qk-benchmark --m qwen3.8-flash-next -o test --task-ids BasicGates/1.1
+uv run qk-benchmark -m qwen3.8-flash-next -o test --task-ids BasicGates/1.1
 
 # Use concurrency to speed up benchmarking runs and specify parameters
-uv run qk-benchmark --m qwen3.8-flash-next -o quantum-katas -x 6 -t 0.2 1
+uv run qk-benchmark -m qwen3.8-flash-next -o quantum-katas -x 6 -t 0.2 1
 
 # You can also run a whole model registry
 uv run qk-benchmark --config models.spark.json --all -i AGENTS.md

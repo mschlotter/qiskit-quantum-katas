@@ -97,7 +97,7 @@ class PromptConfig:
 class EvaluationConfig:
     """Configuration for code evaluation."""
 
-    timeout_seconds: float = 30.0
+    timeout_seconds: float = 60.0
 
 
 RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"

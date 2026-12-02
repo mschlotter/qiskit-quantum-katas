@@ -99,7 +99,7 @@ def run_test(
     code: str,
     test_code: str,
     entry_point: str,
-    timeout: float = 30.0,
+    timeout: float = 60.0,
     test_style: str = "katas",
     test_imports: str = "",
 ) -> tuple[bool, Optional[str], Optional[str], Optional[str]]:
@@ -142,7 +142,7 @@ def evaluate_solution(
     code: str,
     test_code: str,
     entry_point: str,
-    timeout: float = 30.0,
+    timeout: float = 60.0,
     test_style: str = "katas",
     test_imports: str = "",
 ) -> EvaluationResult:

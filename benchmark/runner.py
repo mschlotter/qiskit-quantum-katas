@@ -280,6 +280,71 @@ class BenchmarkRunner:
 
         return generation, evaluation
 
+    def _load_checkpoint(
+        self,
+        checkpoint_path: Path,
+        results: BenchmarkResults,
+        valid_task_ids: set[str],
+    ) -> set[str]:
+        """Load compatible completed tasks from an existing checkpoint file."""
+        with open(checkpoint_path, encoding="utf-8") as f:
+            data = json.load(f)
+
+        if data.get("model_id") != results.model_id:
+            raise ValueError(
+                f"Checkpoint {checkpoint_path} is for model '{data.get('model_id')}', "
+                f"not '{results.model_id}'"
+            )
+
+        saved_settings = data.get("run_settings") or {}
+        current_settings = results.run_settings or {}
+        for key in (
+            "dataset_sha256",
+            "num_runs",
+            "temperature",
+            "reasoning_effort",
+            "instructions_sha256",
+            "max_tokens",
+        ):
+            if key in saved_settings and key in current_settings:
+                if saved_settings[key] != current_settings[key]:
+                    raise ValueError(
+                        f"Checkpoint {checkpoint_path} mismatch on '{key}': "
+                        f"{saved_settings[key]!r} != {current_settings[key]!r}"
+                    )
+
+        if isinstance(data.get("start_time"), str):
+            results.start_time = data["start_time"]
+
+        completed_ids: set[str] = set()
+        for entry in data.get("results", []):
+            task_id = entry.get("task_id")
+            if task_id not in valid_task_ids or task_id in completed_ids:
+                continue
+            generation = GenerationResult(**entry["generation"])
+            if generation.error:
+                continue
+            evaluation = EvaluationResult(**entry["evaluation"])
+            task_result = TaskResult(
+                task_id=task_id,
+                category=entry["category"],
+                entry_point=entry["entry_point"],
+                generation=generation,
+                evaluation=evaluation,
+                timestamp=entry.get("timestamp", results.start_time),
+            )
+            results.results.append(task_result)
+            results.completed_tasks += 1
+            if evaluation.passed:
+                results.passed_tasks += 1
+            elif evaluation.error_message:
+                results.error_tasks += 1
+            else:
+                results.failed_tasks += 1
+            completed_ids.add(task_id)
+
+        return completed_ids
+
     def run(
         self,
         verbose: Optional[bool] = None,
@@ -290,6 +355,7 @@ class BenchmarkRunner:
         stop_on_generation_error: bool = False,
         concurrency: int = 1,
         limiter: Optional[threading.Semaphore] = None,
+        resume: bool = False,
     ) -> BenchmarkResults:
         """Run the benchmark on all tasks.
 
@@ -301,6 +367,7 @@ class BenchmarkRunner:
             debug: Print raw model responses for failed tasks
             concurrency: Maximum tasks of this run in flight at once
             limiter: Optional semaphore shared with other runs of the same model
+            resume: Resume from an existing checkpoint file if present
         """
         verbose = verbose if verbose is not None else self.config.verbose
         model_name = model_name or self.model_config.model_id
@@ -331,6 +398,18 @@ class BenchmarkRunner:
             checkpoint_id += "__" + _safe_filename(self.config.variant_label)
         checkpoint_path = self.config.output_dir / f"checkpoint_{checkpoint_id}.json"
 
+        order = {task.task_id: index for index, task in enumerate(self.tasks)}
+        pending_tasks = list(self.tasks)
+        if resume and checkpoint_path.exists():
+            completed_ids = self._load_checkpoint(checkpoint_path, results, set(order))
+            pending_tasks = [task for task in self.tasks if task.task_id not in completed_ids]
+            print(
+                f"Resuming {model_name} from {checkpoint_path}: "
+                f"{len(completed_ids)}/{len(self.tasks)} completed, "
+                f"{len(pending_tasks)} remaining",
+                flush=True,
+            )
+
         cancelled = threading.Event()
 
         def run_task(task: Task) -> list[tuple[GenerationResult, EvaluationResult]]:
@@ -348,29 +427,31 @@ class BenchmarkRunner:
                     break
             return all_runs
 
-        order = {task.task_id: index for index, task in enumerate(self.tasks)}
-        executor = ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(self.tasks))))
-        try:
-            futures = {executor.submit(run_task, task): task for task in self.tasks}
-            for future in as_completed(futures):
-                task = futures[future]
-                all_runs = future.result()
-                failure = next((g.error for g, _ in all_runs if g.error), None)
-                if stop_on_generation_error and failure:
-                    for pending in futures:
-                        pending.cancel()
-                    executor.shutdown(wait=True)
-                    results.results.sort(key=lambda r: order[r.task_id])
-                    results.save(checkpoint_path)
-                    raise RuntimeError(f"{task.task_id}: generation failed: {failure}")
-                if len(all_runs) < num_runs:
-                    continue  # interrupted by another task's generation error
-                self._record(results, task, all_runs, verbose, debug, progress_callback, model_name)
-                if results.completed_tasks % self.config.checkpoint_interval == 0:
-                    results.results.sort(key=lambda r: order[r.task_id])
-                    results.save(checkpoint_path)
-        finally:
-            executor.shutdown(wait=True, cancel_futures=True)
+        if pending_tasks:
+            executor = ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(pending_tasks))))
+            try:
+                futures = {executor.submit(run_task, task): task for task in pending_tasks}
+                for future in as_completed(futures):
+                    task = futures[future]
+                    all_runs = future.result()
+                    failure = next((g.error for g, _ in all_runs if g.error), None)
+                    if stop_on_generation_error and failure:
+                        for pending in futures:
+                            pending.cancel()
+                        executor.shutdown(wait=True)
+                        results.results.sort(key=lambda r: order[r.task_id])
+                        results.save(checkpoint_path)
+                        raise RuntimeError(f"{task.task_id}: generation failed: {failure}")
+                    if len(all_runs) < num_runs:
+                        continue  # interrupted by another task's generation error
+                    self._record(
+                        results, task, all_runs, verbose, debug, progress_callback, model_name,
+                    )
+                    if results.completed_tasks % self.config.checkpoint_interval == 0:
+                        results.results.sort(key=lambda r: order[r.task_id])
+                        results.save(checkpoint_path)
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
 
         results.results.sort(key=lambda r: order[r.task_id])
         results.end_time = datetime.now().isoformat()
@@ -579,6 +660,7 @@ def _save_result(
 def _run_variant(
     name: str, config: BenchmarkConfig, variant: Variant, warmup_ms: Optional[float], debug: bool,
     concurrency: int = 1, limiter: Optional[threading.Semaphore] = None,
+    resume: bool = False,
 ) -> tuple[BenchmarkResults, Path]:
     runner = BenchmarkRunner(config=config)
     model = runner.model_config
@@ -614,7 +696,7 @@ def _run_variant(
         debug=debug, run_settings=settings, verbose=False,
         model_name=name, progress_callback=progress if config.verbose else None,
         stop_on_generation_error=model.provider == ProviderType.LOCAL,
-        concurrency=concurrency, limiter=limiter,
+        concurrency=concurrency, limiter=limiter, resume=resume,
     )
     output = _save_result(results, config.output_dir, name, model, instruction)
     print(f"{display}: {results.passed_tasks}/{results.completed_tasks} passed -> {output}",
@@ -682,6 +764,10 @@ def main():
         "--concurrency", "-x", type=int,
         help="Max in-flight requests per model, shared by its variants and tasks "
              "(default: the model's 'concurrency' setting, else 1; models stay sequential)",
+    )
+    parser.add_argument(
+        "--resume", action="store_true",
+        help="Resume from existing checkpoint_<model>.json files in --output",
     )
     parser.add_argument(
         "--dry-run",
@@ -817,6 +903,7 @@ def main():
         local or args.parallel < 0 or args.temperature or args.reasoning_effort or instructions
         or args.concurrency is not None or len(variants) > 1 or args.discover or args.dry_run
         or args.max_tokens is not None or args.timeout is not None or len(args.model or []) > 1
+        or args.resume
     ):
         parser.error("--parallel is for hosted runs only; use --concurrency for local variants")
 
@@ -917,7 +1004,7 @@ def main():
                 )
                 future = executor.submit(
                     _run_variant, model_name, config, variant, warmup_ms, args.debug,
-                    concurrency, limiter,
+                    concurrency, limiter, args.resume,
                 )
                 pending[future] = label
             for future in as_completed(pending):

@@ -187,7 +187,7 @@ Long names are shortened.
 The full settings and instruction hash remain in the JSON.
 Existing results keep their original names.
 Partial progress is periodically written to checkpoint files.
-Checkpoints are not resumable.
+Pass `--resume` to continue an interrupted run from matching `checkpoint_<model>.json` files in `--output` (completed tasks are skipped; dataset, model, and variant settings must match).
 Checkpoints and summary files from older ablation runs are excluded from comparisons.
 
 ### Compare results
@@ -286,7 +286,7 @@ vLLM batches requests automatically.
 llama.cpp needs as many slots as requests, e.g. `llama-server -np 4`.
 LiteLLM forwards requests, so the backend behind the route decides.
 Waiting requests count against `--timeout`; raise it when the server queues.
-If a local request fails, queued tasks of that variant are cancelled and a checkpoint is written.
+If a local request fails, queued tasks of that variant are cancelled and a checkpoint is written; re-run with `--resume` (and optionally a lower `-x`) to continue from it.
 
 ### Instructions
 
@@ -335,6 +335,7 @@ Other switches:
 | `--categories NAME...` / `--task-ids ID...` | Filter the tasks to run |
 | `--dataset FILE` | Use a different task dataset |
 | `--dry-run` | Preview the run without sending completion requests |
+| `--resume` | Resume from matching `checkpoint_<model>.json` files in `--output` |
 | `--max-tokens N` | Override the model's output-token limit |
 | `--timeout SEC` / `--load-timeout SEC` | Set request or local warm-up timeout |
 | `--num-runs N` / `--aggregate MODE` | Repeat tasks and choose an aggregation mode |

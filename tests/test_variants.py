@@ -498,3 +498,58 @@ def test_rejected_effort_fails_variant_not_entire_batch(monkeypatch, tmp_path):
     assert len(list(tmp_path.glob("checkpoint_*reasoning-high.json"))) == 1
     result, = tmp_path.glob("qwen3.8-flash-next__t-0.6_r-xhigh_i-none_????????_??????.json")
     assert json.loads(result.read_bytes())["completed_tasks"] == 1
+
+
+def test_resume_from_checkpoint_skips_completed_tasks(monkeypatch, tmp_path):
+    seen_prompts = []
+    fail_second = True
+
+    def handle(body, tasks):
+        if body["max_tokens"] == 1:
+            return completion(body, "OK")
+        prompt = body["messages"][-1]["content"]
+        seen_prompts.append(prompt)
+        task = next(task for task in tasks if task["prompt"] == prompt)
+        if fail_second and task["task_id"] == tasks[1]["task_id"]:
+            return httpx.Response(400, json={"error": {"message": "transient stop"}})
+        return completion(body, task["canonical_solution"])
+
+    with monkeypatch.context() as m:
+        with pytest.raises(SystemExit):
+            _concurrency_run(m, tmp_path, {}, ["-x", "1"], handle)
+
+    assert len(seen_prompts) == 2
+    checkpoint = json.loads((tmp_path / "out" / "checkpoint_m.json").read_text())
+    assert checkpoint["completed_tasks"] == 1
+
+    seen_prompts.clear()
+    fail_second = False
+    with monkeypatch.context() as m:
+        tasks = _concurrency_run(m, tmp_path, {}, ["-x", "1", "--resume"], handle)
+
+    # Only the 2 remaining tasks should be requested on resume.
+    assert len(seen_prompts) == 2
+    result_file, = (tmp_path / "out").glob("m__t-0.0_r-none_i-none_????????_??????.json")
+    result = json.loads(result_file.read_text())
+    assert result["completed_tasks"] == 3
+    assert result["passed_tasks"] == 3
+    assert [r["task_id"] for r in result["results"]] == [t["task_id"] for t in tasks]
+
+
+def test_resume_rejects_mismatched_checkpoint(monkeypatch, tmp_path, capsys):
+    def handle(body, tasks):
+        if body["max_tokens"] == 1:
+            return completion(body, "OK")
+        return httpx.Response(400, json={"error": {"message": "stop"}})
+
+    with monkeypatch.context() as m:
+        with pytest.raises(SystemExit):
+            _concurrency_run(m, tmp_path, {}, ["-x", "1"], handle)
+
+    with monkeypatch.context() as m:
+        with pytest.raises(SystemExit):
+            _concurrency_run(
+                m, tmp_path, {}, ["-x", "1", "--max-tokens", "128", "--resume"], handle
+            )
+
+    assert "mismatch on 'max_tokens'" in capsys.readouterr().err

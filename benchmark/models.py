@@ -150,8 +150,21 @@ class Provider(ABC):
         return f"{self.config.provider.value}:{self.config.model_id}"
 
 
+def _build_headers(config: ModelConfig) -> dict[str, str]:
+    """Merge default benchmark headers with any custom headers from config."""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "X-Caller": X_CALLER,
+    }
+    if config.headers:
+        headers.update({k: resolve_header_value(v) for k, v in config.headers.items()})
+    return headers
+
+
 class AnthropicProvider(Provider):
     """Anthropic Claude provider."""
+
+    supported_settings = Provider.supported_settings | {"timeout"}
 
     def __init__(self, config: ModelConfig):
         super().__init__(config)
@@ -160,20 +173,15 @@ class AnthropicProvider(Provider):
         except ImportError:
             raise ImportError("anthropic package required: pip install anthropic")
 
-        # Build headers, merging defaults with any custom headers from config
-        # Resolve env var references in header values
-        headers = {
-            "User-Agent": USER_AGENT,
-            "X-Caller": X_CALLER,
+        kwargs: dict = {
+            "api_key": config.api_key,
+            "default_headers": _build_headers(config),
+            "max_retries": 0,
         }
-        if config.headers:
-            resolved_headers = {k: resolve_header_value(v) for k, v in config.headers.items()}
-            headers.update(resolved_headers)
+        if config.timeout is not None:
+            kwargs["timeout"] = config.timeout
 
-        self.client = Anthropic(
-            api_key=config.api_key,
-            default_headers=headers,
-        )
+        self.client = Anthropic(**kwargs)
 
     def _generate_impl(self, prompt: str, system_prompt: Optional[str] = None) -> GenerationResult:
         start_time = time.time()
@@ -222,19 +230,10 @@ class OpenAIProvider(Provider):
         except ImportError:
             raise ImportError("openai package required: pip install openai")
 
-        # Build headers, merging defaults with any custom headers from config
-        # Resolve env var references in header values
-        headers = {
-            "User-Agent": USER_AGENT,
-            "X-Caller": X_CALLER,
-        }
-        if config.headers:
-            resolved_headers = {k: resolve_header_value(v) for k, v in config.headers.items()}
-            headers.update(resolved_headers)
-
         kwargs = {
             "api_key": config.api_key,
-            "default_headers": headers,
+            "default_headers": _build_headers(config),
+            "max_retries": 0,
         }
         if config.provider == ProviderType.LOCAL:
             kwargs["api_key"] = config.api_key or "local-no-key"
@@ -304,7 +303,9 @@ class GoogleProvider(Provider):
         try:
             import google.generativeai as genai
         except ImportError:
-            raise ImportError("google-generativeai package required: pip install google-generativeai")
+            raise ImportError(
+                "google-generativeai package required: pip install google-generativeai"
+            )
 
         genai.configure(api_key=config.api_key)
         self.genai = genai
@@ -352,6 +353,8 @@ class GoogleProvider(Provider):
 class QiskitAssistantProvider(Provider):
     """IBM Qiskit Code Assistant provider."""
 
+    supported_settings = Provider.supported_settings | {"timeout"}
+
     def __init__(self, config: ModelConfig):
         super().__init__(config)
         try:
@@ -379,8 +382,7 @@ class QiskitAssistantProvider(Provider):
                 headers={
                     "Authorization": f"Bearer {self.config.api_key}",
                     "Content-Type": "application/json",
-                    "User-Agent": USER_AGENT,
-                    "X-Caller": X_CALLER,
+                    **_build_headers(self.config),
                 },
                 json={
                     "prompt": full_prompt,
@@ -388,7 +390,7 @@ class QiskitAssistantProvider(Provider):
                     "max_tokens": self.config.max_tokens,
                     "temperature": self.config.temperature,
                 },
-                timeout=120,
+                timeout=self.config.timeout or 120,
             )
             response.raise_for_status()
             data = response.json()

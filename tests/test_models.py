@@ -58,8 +58,7 @@ def _make_provider(monkeypatch, handler) -> OpenAIProvider:
         "OpenAI",
         lambda **kw: constructor(
             http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-            max_retries=0,
-            **kw,
+            **{**kw, "max_retries": 0},
         ),
     )
     return OpenAIProvider(

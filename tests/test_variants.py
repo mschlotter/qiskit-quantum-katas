@@ -189,8 +189,10 @@ def mock_completions(monkeypatch, handler):
     monkeypatch.setenv("LOCAL_API_KEY", "test-only")
     monkeypatch.setattr(
         openai, "OpenAI",
-        lambda **kw: constructor(http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-                                 max_retries=0, **kw),
+        lambda **kw: constructor(
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+            **{**kw, "max_retries": 0},
+        ),
     )
 
 

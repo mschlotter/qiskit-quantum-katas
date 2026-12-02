@@ -4,17 +4,18 @@ import json
 import math
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
-
 
 # =============================================================================
 # Statistical Analysis Functions
 # =============================================================================
 
 
-def wilson_score_interval(successes: int, trials: int, confidence: float = 0.95) -> tuple[float, float]:
+def wilson_score_interval(
+    successes: int, trials: int, confidence: float = 0.95
+) -> tuple[float, float]:
     """Calculate Wilson score confidence interval for a proportion.
 
     More accurate than normal approximation, especially for small samples
@@ -44,26 +45,13 @@ def wilson_score_interval(successes: int, trials: int, confidence: float = 0.95)
     return (max(0.0, center - margin), min(1.0, center + margin))
 
 
-def clopper_pearson_interval(successes: int, trials: int, confidence: float = 0.95) -> tuple[float, float]:
-    """Calculate Clopper-Pearson exact confidence interval.
-
-    More conservative than Wilson score, guaranteed coverage.
-    Uses beta distribution quantiles.
-
-    Args:
-        successes: Number of successes
-        trials: Total number of trials
-        confidence: Confidence level (default: 0.95)
-
-    Returns:
-        (lower_bound, upper_bound) tuple
-    """
+def clopper_pearson_interval(
+    successes: int, trials: int, confidence: float = 0.95
+) -> tuple[float, float]:
+    """Calculate confidence interval using Wilson score (n < 30) or normal approximation."""
     if trials == 0:
         return (0.0, 0.0)
 
-    alpha = 1 - confidence
-
-    # For simplicity, use normal approximation when sample is large enough
     # For small samples, fall back to Wilson which is more practical
     if trials < 30:
         return wilson_score_interval(successes, trials, confidence)
@@ -203,8 +191,8 @@ def mcnemar_test(model_a_correct: list[bool], model_b_correct: list[bool]) -> tu
         raise ValueError("Lists must have same length")
 
     # Count discordant pairs
-    b = sum(1 for a, b_val in zip(model_a_correct, model_b_correct) if a and not b_val)  # A correct, B wrong
-    c = sum(1 for a, b_val in zip(model_a_correct, model_b_correct) if not a and b_val)  # A wrong, B correct
+    b = sum(1 for a, b_val in zip(model_a_correct, model_b_correct) if a and not b_val)
+    c = sum(1 for a, b_val in zip(model_a_correct, model_b_correct) if not a and b_val)
 
     if b + c == 0:
         return (0.0, 1.0)  # No difference
@@ -395,8 +383,8 @@ def format_markdown_report(report: BenchmarkReport, include_ci: bool = True) -> 
         "",
         "## Summary",
         "",
-        f"| Metric | Value |",
-        f"|--------|-------|",
+        "| Metric | Value |",
+        "|--------|-------|",
         f"| Model | {report.display_name} |",
         f"| Provider | {report.provider} |",
         f"| Total Tasks | {report.total_tasks} |",
@@ -435,7 +423,8 @@ def format_markdown_report(report: BenchmarkReport, include_ci: bool = True) -> 
             )
         else:
             lines.append(
-                f"| {cat.name} | {cat.total} | {cat.passed} | {cat.failed} | {cat.errors} | {cat.pass_rate:.1%} |"
+                f"| {cat.name} | {cat.total} | {cat.passed} | {cat.failed} "
+                f"| {cat.errors} | {cat.pass_rate:.1%} |"
             )
 
     if report.error_breakdown:
@@ -700,7 +689,10 @@ def format_statistical_comparison(
 
     for report in sorted(reports, key=lambda r: -r.pass_rate):
         if report.stats:
-            se = report.stats.std / math.sqrt(report.stats.n_samples) if report.stats.n_samples > 0 else 0
+            se = (
+                report.stats.std / math.sqrt(report.stats.n_samples)
+                if report.stats.n_samples > 0 else 0
+            )
             ci_str = f"[{report.stats.ci_lower:.1%}, {report.stats.ci_upper:.1%}]"
             lines.append(
                 f"| {report.display_name} | {report.pass_rate:.1%} | {ci_str} | {se:.3f} |"
@@ -711,7 +703,8 @@ def format_statistical_comparison(
     # Add note about confidence intervals
     lines.extend([
         "",
-        "*Note: 95% CI calculated using Wilson score interval, which provides accurate coverage even for small samples and proportions near 0 or 1.*",
+        "*Note: 95% CI calculated using Wilson score interval, "
+        "which provides accurate coverage even for small samples and proportions near 0 or 1.*",
         "",
     ])
 
@@ -807,7 +800,10 @@ def main():
                 report = generate_report(data)
                 print(f"  {path.name}")
                 print(f"    Model: {report.display_name}")
-                print(f"    Pass Rate: {report.pass_rate:.1%} ({report.passed}/{report.total_tasks})")
+                print(
+                    f"    Pass Rate: {report.pass_rate:.1%} "
+                    f"({report.passed}/{report.total_tasks})"
+                )
                 print()
         sys.exit(0)
 

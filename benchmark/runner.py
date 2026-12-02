@@ -6,6 +6,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
@@ -92,7 +93,7 @@ class BenchmarkResults:
             "passed_tasks": self.passed_tasks,
             "failed_tasks": self.failed_tasks,
             "error_tasks": self.error_tasks,
-            "pass_rate": self.passed_tasks / self.completed_tasks if self.completed_tasks > 0 else 0,
+            "pass_rate": self.pass_rate,
             "start_time": self.start_time,
             "end_time": self.end_time,
             "run_settings": self.run_settings,
@@ -103,8 +104,20 @@ class BenchmarkResults:
         """Save results to JSON file."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "x" if exclusive else "w") as f:
-            json.dump(self.to_dict(), f, indent=2)
+        if exclusive:
+            with open(path, "x", encoding="utf-8") as f:
+                json.dump(self.to_dict(), f, indent=2)
+            return
+
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.to_dict(), f, indent=2)
+            os.replace(tmp_path, path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     @property
     def pass_rate(self) -> float:
@@ -246,7 +259,9 @@ class BenchmarkRunner:
                 )
             return self._providers[temperature]
 
-    def _run_single_task(self, task: Task, run_idx: int = 0) -> tuple[GenerationResult, EvaluationResult]:
+    def _run_single_task(
+        self, task: Task, run_idx: int = 0
+    ) -> tuple[GenerationResult, EvaluationResult]:
         """Run a single task and return generation and evaluation results."""
         system_prompt = self.config.prompt.get_system_prompt()
 
@@ -515,29 +530,24 @@ class BenchmarkRunner:
         elif generation.error or evaluation.error_message:
             results.error_tasks += 1
             status = "ERROR"
+            error_msg = generation.error or evaluation.error_message or "Unknown error"
             if verbose:
-                error_msg = generation.error or evaluation.error_message or "Unknown error"
                 print(f"ERROR: {error_msg[:50]}...")
-            if debug:
-                print(f"\n--- DEBUG: {task.task_id} ---")
-                print(f"Error: {generation.error or evaluation.error_message}")
-                print(f"Response ({len(generation.content)} chars):")
-                print(generation.content[:1000] if generation.content else "(empty)")
-                if len(generation.content) > 1000:
-                    print(f"... ({len(generation.content) - 1000} more chars)")
-                print("--- END DEBUG ---\n")
         else:
             results.failed_tasks += 1
             status = "FAIL"
             if verbose:
                 print("FAIL")
-            if debug:
-                print(f"\n--- DEBUG: {task.task_id} ---")
-                print(f"Response ({len(generation.content)} chars):")
-                print(generation.content[:1000] if generation.content else "(empty)")
-                if len(generation.content) > 1000:
-                    print(f"... ({len(generation.content) - 1000} more chars)")
-                print("--- END DEBUG ---\n")
+
+        if debug and not evaluation.passed:
+            print(f"\n--- DEBUG: {task.task_id} ---")
+            if generation.error or evaluation.error_message:
+                print(f"Error: {generation.error or evaluation.error_message}")
+            print(f"Response ({len(generation.content)} chars):")
+            print(generation.content[:1000] if generation.content else "(empty)")
+            if len(generation.content) > 1000:
+                print(f"... ({len(generation.content) - 1000} more chars)")
+            print("--- END DEBUG ---\n")
 
         # Progress callback for parallel monitoring
         if progress_callback:
@@ -583,8 +593,6 @@ def run_single_model_benchmark(
     run_config: Optional[RunConfig] = None,
 ) -> tuple[str, Path, float]:
     """Run benchmark for a single model. Used for parallel execution."""
-    from .config import PromptConfig, RunConfig
-
     # When using progress queue, don't print verbose output (use queue instead)
     use_verbose = verbose and not progress_queue
 
@@ -620,7 +628,9 @@ def run_single_model_benchmark(
 
     # Send completion
     if progress_queue:
-        progress_queue.put((model_name, results.completed_tasks, len(runner.tasks), results.passed_tasks, "DONE"))
+        progress_queue.put((
+            model_name, results.completed_tasks, len(runner.tasks), results.passed_tasks, "DONE",
+        ))
 
     return model_name, output_file, results.pass_rate
 

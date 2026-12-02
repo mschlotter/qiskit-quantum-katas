@@ -10,6 +10,7 @@ from .config import (
     get_model_config,
     load_models_from_json,
 )
+from .dataset import Task
 from .evaluator import (
     EvaluationResult,
     evaluate_solution,
@@ -39,7 +40,6 @@ from .reporter import (
 from .runner import (
     BenchmarkResults,
     BenchmarkRunner,
-    Task,
     TaskResult,
 )
 

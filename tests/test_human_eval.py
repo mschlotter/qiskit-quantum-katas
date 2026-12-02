@@ -4,10 +4,11 @@ import sys
 
 import pytest
 
+from benchmark.dataset import HUMAN_EVAL_DATASETS, load_dataset, resolve_dataset
 from benchmark.evaluator import evaluate_solution
 from benchmark.models import GenerationResult
 from benchmark.reporter import compare_reports, generate_report
-from benchmark.runner import HUMAN_EVAL_DATASETS, load_dataset, main, resolve_dataset
+from benchmark.runner import main
 
 
 @pytest.fixture

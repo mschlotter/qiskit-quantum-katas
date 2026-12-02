@@ -236,19 +236,19 @@ def test_spark_wire_requests_grading_and_model_boundaries(
     monkeypatch.setattr(sys, "argv", [
         "qk-benchmark", "--config", str(ROOT / "models.spark.json"), "--model", *models,
         "--task-ids", task["task_id"], "--dataset", str(ROOT / "dataset/qiskit_quantumkatas.jsonl"),
-        "--temperature", "0.15", "0.85", "--instructions", str(instructions), "--num-runs", "2",
+        "--temperature", "0.15", "0.85", "--instructions", str(instructions),
         "--concurrency", "2", "--base-url", "192.0.2.1:4100", "--load-timeout", "901",
         "--timeout", "620", "--output", str(output), "--quiet",
     ])
     runner.main()
 
     assert len(boundary) == 2  # both first-model variants finished grading and writing
-    assert [body["model"] for _, body, _ in requests] == [m for m in models for _ in range(5)]
+    assert [body["model"] for _, body, _ in requests] == [m for m in models for _ in range(3)]
     assert {url for url, _, _ in requests} == {"http://192.0.2.1:4100/v1/chat/completions"}
     for model in models:
         calls = [(body, timeout) for _, body, timeout in requests if body["model"] == model]
         assert calls[0][0]["max_tokens"] == 1 and calls[0][1] == 901
-        assert sorted(body["temperature"] for body, _ in calls[1:]) == [0.15, 0.15, 0.85, 0.85]
+        assert sorted(body["temperature"] for body, _ in calls[1:]) == [0.15, 0.85]
         for body, timeout in calls[1:]:
             assert timeout == 620 and body["reasoning_effort"] == "medium"
             system, user = body["messages"]

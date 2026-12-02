@@ -272,7 +272,7 @@ uv run qk-benchmark --config models.spark.json --model qwen3.8-flash-next \
 
 Reasoning levels are server/model-specific; the runner sends the requested value as-is.
 A server may reject unsupported levels.
-Other settings are `--max-tokens N`, `--timeout SEC` and `--num-runs N` (with `--aggregate MODE`).
+Other settings are `--max-tokens N` and `--timeout SEC`.
 
 A local model receives one warm-up request before its variants.
 `--load-timeout` controls how long the client waits for that warm-up.
@@ -342,7 +342,6 @@ Other switches:
 | `--resume` | Resume from matching `checkpoint_<model>.json` files in `--output` |
 | `--max-tokens N` | Override the model's output-token limit |
 | `--timeout SEC` / `--load-timeout SEC` | Set request or local warm-up timeout |
-| `--num-runs N` / `--aggregate MODE` | Repeat tasks and choose an aggregation mode |
 | `--parallel [N]` / `-p` | Parallel hosted models only; not for local models or sweeps |
 
 ### `qk-compare`

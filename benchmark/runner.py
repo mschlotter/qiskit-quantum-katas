@@ -23,7 +23,6 @@ from .config import (
     ModelConfig,
     PromptConfig,
     ProviderType,
-    RunConfig,
     find_models,
     load_models_from_json,
     resolve_models,
@@ -205,16 +204,6 @@ def load_dataset(path: Path) -> Dataset:
     return Dataset(tasks, name, hashlib.sha256(data).hexdigest())
 
 
-def load_tasks(
-    path: Path, task_ids: Optional[list[str]] = None, categories: Optional[list[str]] = None,
-) -> list[Task]:
-    return [
-        task for task in load_dataset(path).tasks
-        if (not task_ids or task.task_id in task_ids)
-        and (not categories or task.category in categories)
-    ]
-
-
 class BenchmarkRunner:
     """Runs benchmarks against LLM providers."""
 
@@ -247,34 +236,11 @@ class BenchmarkRunner:
             if (not self.config.task_ids or task.task_id in self.config.task_ids)
             and (not self.config.categories or task.category in self.config.categories)
         ]
-        self._providers = {self.model_config.temperature: self.provider}
-        self._providers_lock = threading.Lock()
 
-    def _provider_for(self, temperature: float) -> Provider:
-        """Return a provider for one temperature without mutating shared configuration."""
-        with self._providers_lock:
-            if temperature not in self._providers:
-                self._providers[temperature] = create_provider(
-                    replace(self.model_config, temperature=temperature)
-                )
-            return self._providers[temperature]
-
-    def _run_single_task(
-        self, task: Task, run_idx: int = 0
-    ) -> tuple[GenerationResult, EvaluationResult]:
-        """Run a single task and return generation and evaluation results."""
+    def _run_single_task(self, task: Task) -> tuple[GenerationResult, EvaluationResult]:
+        """Generate and grade one task."""
         system_prompt = self.config.prompt.get_system_prompt()
-
-        temperature = self.model_config.temperature
-        if self.config.runs.num_runs > 1 and run_idx > 0 and self.config.runs.vary_temperature:
-            # Use slightly different temperatures for variance
-            temps = self.config.runs.temperatures
-            if len(temps) > 1:
-                temperature = temps[run_idx % len(temps)]
-            else:
-                temperature = min(0.3, 0.1 * run_idx)
-
-        generation = self._provider_for(temperature).generate(task.prompt, system_prompt)
+        generation = self.provider.generate(task.prompt, system_prompt)
 
         if generation.error:
             evaluation = EvaluationResult(
@@ -317,10 +283,6 @@ class BenchmarkRunner:
         current_settings = results.run_settings or {}
         for key in (
             "dataset_sha256",
-            "num_runs",
-            "aggregate",
-            "vary_temperature",
-            "temperatures",
             "temperature",
             "reasoning_effort",
             "system_prompt_sha256",
@@ -397,7 +359,6 @@ class BenchmarkRunner:
         """
         verbose = verbose if verbose is not None else self.config.verbose
         model_name = model_name or self.model_config.model_id
-        num_runs = self.config.runs.num_runs
 
         results = BenchmarkResults(
             model_id=self.model_config.model_id,
@@ -411,15 +372,8 @@ class BenchmarkRunner:
             start_time=datetime.now().isoformat(),
             run_settings={
                 **(run_settings or {}),
-                "num_runs": num_runs,
-                "aggregate": self.config.runs.aggregate_method,
-                "vary_temperature": self.config.runs.vary_temperature and num_runs > 1,
                 "dataset": self.dataset.name,
                 "dataset_sha256": self.dataset.sha256,
-                "temperatures": (
-                    self.config.runs.temperatures
-                    if self.config.runs.vary_temperature and num_runs > 1 else []
-                ),
                 "temperature": self.model_config.temperature,
                 "reasoning_effort": self.model_config.reasoning_effort,
                 "system_prompt_sha256": hashlib.sha256(
@@ -450,22 +404,19 @@ class BenchmarkRunner:
 
         cancelled = threading.Event()
 
-        def run_task(task: Task) -> list[tuple[GenerationResult, EvaluationResult]]:
-            all_runs = []
-            for run_idx in range(num_runs):
-                if cancelled.is_set():
-                    break
-                if limiter:
-                    with limiter:
-                        if cancelled.is_set():
-                            break
-                        all_runs.append(self._run_single_task(task, run_idx))
-                else:
-                    all_runs.append(self._run_single_task(task, run_idx))
-                if all_runs[-1][0].error and stop_on_generation_error:
-                    cancelled.set()
-                    break
-            return all_runs
+        def run_task(task: Task) -> Optional[tuple[GenerationResult, EvaluationResult]]:
+            if limiter:
+                with limiter:
+                    if cancelled.is_set():
+                        return None
+                    outcome = self._run_single_task(task)
+            elif cancelled.is_set():
+                return None
+            else:
+                outcome = self._run_single_task(task)
+            if outcome[0].error and stop_on_generation_error:
+                cancelled.set()
+            return outcome
 
         if pending_tasks:
             executor = ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(pending_tasks))))
@@ -475,14 +426,12 @@ class BenchmarkRunner:
             def record_future(future):
                 if future.cancelled() or future in recorded:
                     return
-                all_runs = future.result()
-                if len(all_runs) != num_runs:
-                    return
-                if stop_on_generation_error and any(g.error for g, _ in all_runs):
+                outcome = future.result()
+                if outcome is None or (stop_on_generation_error and outcome[0].error):
                     return
                 recorded.add(future)
                 self._record(
-                    results, futures[future], all_runs, verbose, debug,
+                    results, futures[future], *outcome, verbose, debug,
                     progress_callback, model_name,
                 )
 
@@ -492,12 +441,13 @@ class BenchmarkRunner:
                     if future.cancelled():
                         continue
                     task = futures[future]
-                    all_runs = future.result()
-                    failure = next((g.error for g, _ in all_runs if g.error), None)
-                    if stop_on_generation_error and failure:
+                    outcome = future.result()
+                    if stop_on_generation_error and outcome and outcome[0].error:
                         for pending in futures:
                             pending.cancel()
-                        raise RuntimeError(f"{task.task_id}: generation failed: {failure}")
+                        raise RuntimeError(
+                            f"{task.task_id}: generation failed: {outcome[0].error}"
+                        )
                     record_future(future)
                     if results.completed_tasks % self.config.checkpoint_interval == 0:
                         results.results.sort(key=lambda r: order[r.task_id])
@@ -519,44 +469,12 @@ class BenchmarkRunner:
         return results
 
     def _record(
-        self, results, task, all_runs, verbose, debug, progress_callback, model_name,
+        self, results, task, generation, evaluation, verbose, debug, progress_callback, model_name,
     ) -> None:
-        """Aggregate one finished task into the results (called from a single thread)."""
-        num_runs = self.config.runs.num_runs
+        """Add one finished task to the results (called from a single thread)."""
         if verbose:
             print(f"[{results.completed_tasks + 1}/{len(self.tasks)}] {task.task_id}...",
                   end=" ", flush=True)
-
-        # Aggregate results from multiple runs
-        if num_runs > 1:
-            passed_runs = sum(1 for _, ev in all_runs if ev.passed)
-            aggregate = self.config.runs.aggregate_method
-
-            if aggregate == "majority":
-                final_passed = passed_runs > num_runs // 2
-            elif aggregate == "any":
-                final_passed = passed_runs > 0
-            elif aggregate == "all":
-                final_passed = passed_runs == num_runs
-            else:
-                final_passed = all_runs[0][1].passed
-
-            # Use the first passing run, or the first run if none passed
-            best_idx = next((i for i, (_, ev) in enumerate(all_runs) if ev.passed), 0)
-            generation, evaluation = all_runs[best_idx]
-
-            # Override passed status based on aggregation
-            if final_passed != evaluation.passed:
-                evaluation = EvaluationResult(
-                    passed=final_passed,
-                    syntax_valid=evaluation.syntax_valid,
-                    test_passed=final_passed,
-                    error_message=evaluation.error_message,
-                    error_type=evaluation.error_type,
-                    stdout=evaluation.stdout,
-                )
-        else:
-            generation, evaluation = all_runs[0]
 
         task_result = TaskResult(
             task_id=task.task_id,
@@ -606,26 +524,6 @@ class BenchmarkRunner:
                 task.task_id,
             )
 
-    def run_single(self, task_id: str, verbose: bool = True) -> TaskResult:
-        """Run benchmark on a single task."""
-        task = next((t for t in self.tasks if t.task_id == task_id), None)
-        if not task:
-            raise ValueError(f"Task not found: {task_id}")
-
-        if verbose:
-            print(f"Running {task_id}...")
-
-        generation, evaluation = self._run_single_task(task)
-
-        return TaskResult(
-            task_id=task.task_id,
-            category=task.category,
-            entry_point=task.entry_point,
-            generation=generation,
-            evaluation=evaluation,
-        )
-
-
 def run_single_model_benchmark(
     model_name: str,
     model_config: ModelConfig,
@@ -636,7 +534,6 @@ def run_single_model_benchmark(
     verbose: bool,
     progress_queue=None,
     prompt_config: Optional[PromptConfig] = None,
-    run_config: Optional[RunConfig] = None,
 ) -> tuple[str, Path, float]:
     """Run benchmark for a single model. Used for parallel execution."""
     # When using progress queue, don't print verbose output (use queue instead)
@@ -650,7 +547,6 @@ def run_single_model_benchmark(
         task_ids=task_ids,
         verbose=use_verbose,
         prompt=prompt_config or PromptConfig(),
-        runs=run_config or RunConfig(),
     )
 
     runner = BenchmarkRunner(config=config)
@@ -830,14 +726,6 @@ def main():
         action="store_true",
         help="Print run plan and request count without calling models",
     )
-
-    parser.add_argument(
-        "--num-runs", type=int, default=1, help="Number of runs per task (default: 1)"
-    )
-    parser.add_argument(
-        "--aggregate", choices=["majority", "any", "all"], default="majority",
-        help="How to aggregate multiple runs (default: majority)",
-    )
     parser.add_argument(
         "--parallel", "-p", type=int, nargs="?", const=0, default=None,
         help="Parallel hosted models only; incompatible with local models and variant sweeps",
@@ -848,8 +736,6 @@ def main():
         parser.error("--exclude requires --discover")
     if args.concurrency is not None and args.concurrency < 1:
         parser.error("--concurrency must be at least 1")
-    if args.num_runs < 1:
-        parser.error("--num-runs must be at least 1")
     if args.max_tokens is not None and args.max_tokens < 1:
         parser.error("--max-tokens must be at least 1")
     for timeout in (args.timeout, args.load_timeout):
@@ -978,16 +864,12 @@ def main():
     output_dir = Path(args.output)
     if not args.dry_run:
         output_dir.mkdir(parents=True, exist_ok=True)
-    run_config = RunConfig(
-        num_runs=args.num_runs, aggregate_method=args.aggregate,
-        vary_temperature=args.temperature is None,
-    )
     if args.parallel is not None:
         with ProcessPoolExecutor(max_workers=args.parallel or len(selected)) as executor:
             futures = [
                 executor.submit(
                     run_single_model_benchmark, name, models[name], dataset, output_dir,
-                    args.categories, args.task_ids, not args.quiet, None, None, run_config,
+                    args.categories, args.task_ids, not args.quiet, None, None,
                 )
                 for name in models_to_run
             ]
@@ -1002,7 +884,7 @@ def main():
         print(f"Dataset: {dataset_info.name} (sha256: {dataset_info.sha256})")
         print(f"Variants per model: {len(variants)}")
         print(f"Tasks per variant: {len(tasks)}; warm-up requests: {warmups}")
-        planned = len(variants) * len(tasks) * args.num_runs * len(selected) + warmups
+        planned = len(variants) * len(tasks) * len(selected) + warmups
         print(f"Planned API requests: {planned}")
         for name in models_to_run:
             model = models[name]
@@ -1053,10 +935,7 @@ def main():
                 config = BenchmarkConfig(
                     model=model, prompt=prompt, dataset_path=dataset, output_dir=output_dir,
                     categories=args.categories, task_ids=args.task_ids, verbose=not args.quiet,
-                    variant_label=label, runs=replace(
-                        run_config, vary_temperature=run_config.vary_temperature
-                        and model.provider != ProviderType.LOCAL,
-                    ),
+                    variant_label=label,
                 )
                 future = executor.submit(
                     _run_variant, model_name, config, variant, warmup_ms, args.debug,

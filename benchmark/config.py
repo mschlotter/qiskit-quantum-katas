@@ -94,16 +94,6 @@ class PromptConfig:
 
 
 @dataclass
-class RunConfig:
-    """Configuration for multiple runs and statistical analysis."""
-
-    num_runs: int = 1  # Number of runs per task
-    temperatures: list[float] = field(default_factory=lambda: [0.0])  # Temperatures to test
-    aggregate_method: str = "majority"  # How to aggregate: "majority", "any", "all"
-    vary_temperature: bool = True
-
-
-@dataclass
 class EvaluationConfig:
     """Configuration for code evaluation."""
 
@@ -119,7 +109,6 @@ class BenchmarkConfig:
     output_dir: Path = field(default_factory=lambda: Path("results"))
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
     prompt: PromptConfig = field(default_factory=PromptConfig)
-    runs: RunConfig = field(default_factory=RunConfig)
     checkpoint_interval: int = 10
     task_ids: Optional[list[str]] = None
     categories: Optional[list[str]] = None

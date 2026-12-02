@@ -61,7 +61,7 @@ Dataset validation: skill `/validate-dataset` (runs every canonical solution aga
 - Optional OpenAI-compatible settings (`reasoning_effort`, `timeout`, `extra_body`) are sent only when configured. The `Provider.supported_settings` set is used to report settings ignored by a provider.
 - Prompt instructions from `--instructions` are appended to the system prompt. Result JSON records the active variant settings and the instruction file's SHA-256; variant suffixes distinguish result and checkpoint files.
 - **Custom `headers` in model config**: values are env-var *names*, resolved at request time (see README "Custom Headers").
-- **Aggregation** (`--aggregate`): `majority` (default, >50%), `any` (pass@k), `all` (strict).
+- **One attempt per task** — each task is generated and graded once per variant; there is no repeat/aggregation mode.
 - **Temperatures** per model live in its registry; some reasoning models require `temperature=1.0` — don't silently normalize.
 - **`--parallel`** runs each hosted model in its own worker process. Don't assume shared state.
 - **Checkpoints** — pass `--resume` to reuse completed tasks from matching `checkpoint_<model>[__<variant>].json` files in the output directory. Full compatibility metadata is required; older checkpoints are rejected. Without `--resume`, a fresh run starts.

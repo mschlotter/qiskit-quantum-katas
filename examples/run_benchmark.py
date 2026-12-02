@@ -3,14 +3,13 @@
 
 from pathlib import Path
 
-from benchmark import BenchmarkRunner, get_model_config
+from benchmark import BenchmarkConfig, BenchmarkRunner, get_model_config
 
-model = get_model_config("qwen3.8-flash-next")
-runner = BenchmarkRunner(
-    model_config=model,
+config = BenchmarkConfig(
+    model=get_model_config("qwen3.8-flash-next"),
     dataset_path=Path("dataset/qiskit_quantumkatas.jsonl"),
+    task_ids=["BasicGates/1.1"],
 )
-runner.config.task_ids = ["BasicGates/1.1"]
-results = runner.run()
+results = BenchmarkRunner(config=config).run()
 results.save("results/example.json")
 print(f"{results.passed_tasks}/{results.completed_tasks} tasks passed")

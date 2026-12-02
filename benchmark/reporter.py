@@ -84,43 +84,6 @@ def _validate_counts(successes: int, trials: int, confidence: float = 0.95) -> N
         raise ValueError("Confidence must be between zero and one")
 
 
-def pass_at_k(n: int, c: int, k: int) -> float:
-    """Calculate pass@k metric.
-
-    Estimates probability of passing at least once in k attempts,
-    given n total runs with c successes.
-
-    Based on Chen et al. "Evaluating Large Language Models Trained on Code"
-
-    Args:
-        n: Total number of runs
-        c: Number of successful runs
-        k: Number of attempts to consider
-
-    Returns:
-        Estimated pass@k probability
-    """
-    _validate_counts(c, n)
-    if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= n:
-        raise ValueError("k must be an integer with 1 <= k <= n")
-    if n - c < k:
-        return 1.0
-    return 1.0 - math.prod((n - c - i) / (n - i) for i in range(k))
-
-
-def calculate_variance(values: list[float]) -> float:
-    """Calculate sample variance."""
-    if len(values) < 2:
-        return 0.0
-    mean = sum(values) / len(values)
-    return sum((x - mean) ** 2 for x in values) / (len(values) - 1)
-
-
-def calculate_std(values: list[float]) -> float:
-    """Calculate sample standard deviation."""
-    return math.sqrt(calculate_variance(values))
-
-
 @dataclass
 class StatisticalMetrics:
     """Statistical metrics for benchmark results."""
@@ -156,39 +119,6 @@ class StatisticalMetrics:
             ci_lower=ci_lower,
             ci_upper=ci_upper,
             n_samples=total,
-        )
-
-    @classmethod
-    def from_multiple_runs(cls, pass_rates: list[float]) -> "StatisticalMetrics":
-        """Create metrics from multiple run pass rates."""
-        if not pass_rates:
-            return cls(
-                mean=0.0, std=0.0, variance=0.0,
-                ci_lower=0.0, ci_upper=0.0, n_samples=0
-            )
-
-        if any(not 0 <= rate <= 1 for rate in pass_rates):
-            raise ValueError("Pass rates must be between zero and one")
-        n = len(pass_rates)
-        mean = sum(pass_rates) / n
-        variance = calculate_variance(pass_rates)
-        std = math.sqrt(variance)
-
-        # A single observation cannot estimate between-run uncertainty.
-        se = std / math.sqrt(n) if n > 0 else 0
-        from scipy.special import stdtrit
-
-        critical = float(stdtrit(n - 1, 0.975)) if n > 1 else 0.0
-        ci_lower = max(0.0, mean - critical * se) if n > 1 else 0.0
-        ci_upper = min(1.0, mean + critical * se) if n > 1 else 1.0
-
-        return cls(
-            mean=mean,
-            std=std,
-            variance=variance,
-            ci_lower=ci_lower,
-            ci_upper=ci_upper,
-            n_samples=n,
         )
 
 
@@ -268,7 +198,6 @@ class BenchmarkReport:
     total_output_tokens: int
     error_breakdown: dict[str, int]
     stats: Optional[StatisticalMetrics] = None
-    num_runs: int = 1
     variant: Optional[str] = None
     dataset: Optional[str] = None
     dataset_sha256: Optional[str] = None
@@ -457,38 +386,6 @@ def format_markdown_report(report: BenchmarkReport, include_ci: bool = True) -> 
     return "\n".join(lines)
 
 
-def format_csv_report(report: BenchmarkReport) -> str:
-    """Format report as CSV."""
-    lines = ["category,total,passed,failed,errors,pass_rate"]
-    for cat in report.categories:
-        lines.append(f"{cat.name},{cat.total},{cat.passed},{cat.failed},{cat.errors},{cat.pass_rate:.4f}")
-    return "\n".join(lines)
-
-
-def save_report(
-    report: BenchmarkReport,
-    output_path: Path,
-    format: str = "markdown",
-):
-    """Save report to file."""
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    if format == "markdown":
-        content = format_markdown_report(report)
-        if not output_path.suffix:
-            output_path = output_path.with_suffix(".md")
-    elif format == "csv":
-        content = format_csv_report(report)
-        if not output_path.suffix:
-            output_path = output_path.with_suffix(".csv")
-    else:
-        raise ValueError(f"Unknown format: {format}")
-
-    with open(output_path, "w") as f:
-        f.write(content)
-
-
 def _format_table(
     headers: list[str], rows: list[list[str]], *,
     extra_headers: Optional[list[list[str]]] = None,
@@ -659,117 +556,6 @@ def compare_reports(
         lines.extend(f"- `{name}`: `{model_id}`" for name, model_id in shortened)
 
     return "\n".join(lines)
-
-
-def aggregate_multiple_runs(result_files: list[Path]) -> StatisticalMetrics:
-    """Aggregate results from multiple benchmark runs.
-
-    Useful for calculating statistics across repeated runs of the same model.
-
-    Args:
-        result_files: List of paths to result JSON files
-
-    Returns:
-        Statistical metrics across all runs
-    """
-    pass_rates = []
-    for path in result_files:
-        data = load_results(path)
-        pass_rate = data.get("pass_rate", 0.0)
-        pass_rates.append(pass_rate)
-
-    return StatisticalMetrics.from_multiple_runs(pass_rates)
-
-
-def format_statistical_comparison(
-    reports: list[BenchmarkReport],
-    results_data: Optional[list[dict]] = None,
-) -> str:
-    """Generate detailed statistical comparison with significance testing.
-
-    Args:
-        reports: List of benchmark reports
-        results_data: Optional raw results for per-task comparison
-
-    Returns:
-        Markdown formatted comparison with statistical analysis
-    """
-    lines = [
-        "# Statistical Analysis",
-        "",
-        "## Summary Statistics",
-        "",
-        "| Model | Pass Rate | 95% CI | Std Error |",
-        "|-------|-----------|--------|-----------|",
-    ]
-
-    for report in sorted(reports, key=lambda r: -r.pass_rate):
-        if report.stats:
-            se = (
-                report.stats.std / math.sqrt(report.stats.n_samples)
-                if report.stats.n_samples > 0 else 0
-            )
-            ci_str = f"[{report.stats.ci_lower:.1%}, {report.stats.ci_upper:.1%}]"
-            lines.append(
-                f"| {report.display_name} | {report.pass_rate:.1%} | {ci_str} | {se:.3f} |"
-            )
-        else:
-            lines.append(f"| {report.display_name} | {report.pass_rate:.1%} | - | - |")
-
-    # Add note about confidence intervals
-    lines.extend([
-        "",
-        "*95% CI: Wilson score for task proportions; "
-        "Student's t for repeated-run means (unestimable from a single run).*",
-        "",
-    ])
-
-    # If we have raw results, we can do pairwise significance testing
-    if results_data and len(results_data) >= 2:
-        lines.extend([
-            "## Pairwise Comparison",
-            "",
-            "Differences are considered significant at p < 0.05.",
-            "",
-        ])
-
-        # Create comparison matrix
-        model_ids = [r.display_name for r in sorted(reports, key=lambda r: -r.pass_rate)]
-        lines.append("| vs | " + " | ".join(model_ids[1:]) + " |")
-        lines.append("|" + "---|" * len(model_ids))
-
-        # Note: Full pairwise testing requires per-task results which may not be available
-        lines.extend([
-            "",
-            "*Pairwise McNemar test requires per-task results aligned across models.*",
-        ])
-
-    return "\n".join(lines)
-
-
-def compare_results_from_dir(results_dir: Path, include_categories: bool = True) -> str:
-    """Load all results from a directory and generate comparison."""
-    all_results = load_all_results(results_dir)
-    if not all_results:
-        return "No results found in directory."
-
-    reports = [generate_report(data) for _, data in all_results]
-    return compare_reports(reports, include_categories=include_categories)
-
-
-def print_summary(results: dict):
-    """Print a quick summary to console."""
-    report = generate_report(results)
-    print(f"\n{'='*60}")
-    print(f"Model: {report.display_name}")
-    print(f"Pass Rate: {report.pass_rate:.1%} ({report.passed}/{report.total_tasks})")
-    print(f"Avg Latency: {report.avg_latency_ms:.0f}ms")
-    print(f"{'='*60}")
-
-    print("\nBy Category:")
-    for cat in report.categories:
-        bar = "#" * int(cat.pass_rate * 20)
-        print(f"  {cat.name:25} {cat.pass_rate:6.1%} [{bar:20}] ({cat.passed}/{cat.total})")
 
 
 def main():

@@ -189,13 +189,3 @@ def evaluate_solution(
         error_type=error_type,
         stdout=stdout,
     )
-
-
-def validate_dataset_solution(
-    solution: str,
-    test_code: str,
-    entry_point: str,
-) -> bool:
-    """Quick validation of a dataset solution (for testing dataset quality)."""
-    result = evaluate_solution(solution, test_code, entry_point)
-    return result.passed

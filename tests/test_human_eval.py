@@ -7,7 +7,7 @@ import pytest
 from benchmark.evaluator import evaluate_solution
 from benchmark.models import GenerationResult
 from benchmark.reporter import compare_reports, generate_report
-from benchmark.runner import load_dataset, load_tasks, main
+from benchmark.runner import load_dataset, main
 
 
 @pytest.fixture
@@ -34,8 +34,7 @@ def test_load_standard_and_filter(human_rows, tmp_path):
     assert dataset.name == "qiskit-humaneval-standard"
     assert dataset.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
     assert dataset.tasks[0].test_imports == "from math import sqrt"
-    assert len(load_tasks(path, categories=["qiskitHumanEval"])) == 1
-    assert not load_tasks(path, task_ids=["missing"])
+    assert [task.category for task in dataset.tasks] == ["qiskitHumanEval"]
 
 
 def test_load_hard_and_reject_mixed_and_invalid(human_rows, tmp_path):

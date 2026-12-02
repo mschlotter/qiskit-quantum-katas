@@ -1,5 +1,6 @@
 """LLM provider implementations for quantum katas benchmark."""
 
+import os
 import random
 import time
 from abc import ABC, abstractmethod
@@ -27,11 +28,11 @@ def resolve_header_value(value: str) -> str:
     If the value matches an environment variable name, return the env var value.
     This allows configs like {"API_KEY": "LOCAL_API_KEY"} to resolve to the actual key.
     """
-    import os
     env_value = os.environ.get(value)
     if env_value:
         return env_value
     return value
+
 
 RATE_LIMIT_ERROR_PATTERNS = [
     "rate limit",

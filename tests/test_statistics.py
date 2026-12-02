@@ -3,15 +3,12 @@
 import math
 
 import pytest
-from scipy.stats import beta, chi2, t
+from scipy.stats import beta, chi2
 
 from benchmark.reporter import (
     StatisticalMetrics,
     clopper_pearson_interval,
-    format_statistical_comparison,
-    generate_report,
     mcnemar_test,
-    pass_at_k,
     wilson_score_interval,
 )
 
@@ -44,21 +41,6 @@ def test_intervals_reject_invalid_inputs(passed, total, confidence):
             interval(passed, total, confidence)
 
 
-def test_pass_at_k_uses_attempt_counts_only():
-    assert pass_at_k(10, 3, 1) == pytest.approx(0.3)
-    assert pass_at_k(10, 3, 3) == pytest.approx(1 - math.comb(7, 3) / math.comb(10, 3))
-    assert pass_at_k(3, 0, 3) == 0
-    assert pass_at_k(3, 1, 3) == 1
-    stats = StatisticalMetrics.from_pass_counts(56, 70)
-    assert not hasattr(stats, "pass_at_3")
-
-
-@pytest.mark.parametrize("n,c,k", [(3, 56, 3), (3, 1, 4), (3, 1, 0), (0, 0, 1)])
-def test_pass_at_k_rejects_invalid_inputs(n, c, k):
-    with pytest.raises(ValueError):
-        pass_at_k(n, c, k)
-
-
 @pytest.mark.parametrize("b,c", [(10, 1), (1, 10), (5, 5), (30, 1), (0, 0)])
 def test_mcnemar_matches_chi_square_survival_function(b, c):
     statistic, p_value = mcnemar_test([True] * b + [False] * c, [False] * b + [True] * c)
@@ -67,21 +49,6 @@ def test_mcnemar_matches_chi_square_survival_function(b, c):
         assert p_value < 0.05
 
 
-def test_standard_error_is_not_divided_by_sample_size_twice():
+def test_bernoulli_std_gives_expected_standard_error():
     stats = StatisticalMetrics.from_pass_counts(50, 100)
     assert stats.std / math.sqrt(stats.n_samples) == pytest.approx(0.05)
-    report = generate_report({
-        "model_id": "m", "total_tasks": 100, "passed_tasks": 50, "pass_rate": 0.5,
-    })
-    assert "0.050" in format_statistical_comparison([report])
-
-
-def test_repeated_run_confidence_interval_uses_student_t():
-    stats = StatisticalMetrics.from_multiple_runs([0.4, 0.5, 0.6])
-    margin = t.ppf(0.975, 2) * stats.std / math.sqrt(3)
-    assert stats.ci_lower == pytest.approx(0.5 - margin)
-    assert stats.ci_upper == pytest.approx(0.5 + margin)
-    single = StatisticalMetrics.from_multiple_runs([0.5])
-    assert (single.ci_lower, single.ci_upper) == (0, 1)
-    with pytest.raises(ValueError):
-        StatisticalMetrics.from_multiple_runs([float("nan")])

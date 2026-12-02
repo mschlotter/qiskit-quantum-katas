@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 
 from benchmark import runner
-from benchmark.config import BenchmarkConfig, ModelConfig, PromptConfig, ProviderType, RunConfig
+from benchmark.config import BenchmarkConfig, ModelConfig, PromptConfig, ProviderType
 from benchmark.evaluator import EvaluationResult
 from benchmark.models import GenerationResult, Provider
 
@@ -29,7 +29,7 @@ def make_runner(tmp_path):
         config=BenchmarkConfig(model=model, dataset_path=dataset, output_dir=tmp_path),
         provider=StubProvider(model),
     )
-    benchmark._run_single_task = lambda task, idx: (
+    benchmark._run_single_task = lambda task: (
         GenerationResult("code", 0, 0, 1, "m"), EvaluationResult(True, True, True),
     )
     return benchmark
@@ -52,20 +52,13 @@ def test_final_checkpoint_resumes_without_requests(tmp_path):
 
 
 @pytest.mark.parametrize("setting", [
-    "aggregate", "vary_temperature", "temperatures", "temperature",
-    "reasoning_effort", "max_tokens", "extra_body", "prompt", "evaluation_timeout", "dataset",
+    "temperature", "reasoning_effort", "max_tokens", "extra_body", "prompt",
+    "evaluation_timeout", "dataset",
 ])
 def test_resume_rejects_changed_actual_settings(tmp_path, setting):
     benchmark = make_runner(tmp_path)
-    benchmark.config.runs = RunConfig(num_runs=3)
     benchmark.run(model_name="m")
-    if setting == "aggregate":
-        benchmark.config.runs.aggregate_method = "all"
-    elif setting == "vary_temperature":
-        benchmark.config.runs.vary_temperature = False
-    elif setting == "temperatures":
-        benchmark.config.runs.temperatures = [0.1, 0.2]
-    elif setting == "prompt":
+    if setting == "prompt":
         benchmark.config.prompt = PromptConfig(instructions="Different instructions")
     elif setting == "evaluation_timeout":
         benchmark.config.evaluation.timeout_seconds = 60
@@ -88,21 +81,20 @@ def test_resume_rejects_missing_compatibility_fields_without_overwriting(tmp_pat
     benchmark.run(model_name="m")
     path = tmp_path / "checkpoint_m.json"
     data = json.loads(path.read_text())
-    del data["run_settings"]["aggregate"]
+    del data["run_settings"]["max_tokens"]
     path.write_text(json.dumps(data))
     original = path.read_bytes()
-    with pytest.raises(ValueError, match="lacks compatibility field 'aggregate'"):
+    with pytest.raises(ValueError, match="lacks compatibility field 'max_tokens'"):
         benchmark.run(model_name="m", resume=True)
     assert path.read_bytes() == original
 
 
 def test_resume_allows_operational_changes_and_cannot_override_signature(tmp_path):
     benchmark = make_runner(tmp_path)
-    benchmark.run(model_name="m", run_settings={"aggregate": "wrong", "temperature": 2})
+    benchmark.run(model_name="m", run_settings={"temperature": 2})
     benchmark.model_config = replace(benchmark.model_config, timeout=120)
     result = benchmark.run(model_name="m", resume=True, concurrency=2)
     assert result.completed_tasks == 3
-    assert result.run_settings["aggregate"] == "majority"
     assert result.run_settings["temperature"] == 0
 
 
@@ -117,9 +109,9 @@ def test_resume_retries_generation_errors_but_keeps_evaluation_failures(tmp_path
     requested = []
     generate = benchmark._run_single_task
 
-    def track(task, idx):
+    def track(task):
         requested.append(task.task_id)
-        return generate(task, idx)
+        return generate(task)
 
     benchmark._run_single_task = track
     result = benchmark.run(model_name="m", resume=True)
@@ -130,10 +122,8 @@ def test_resume_retries_generation_errors_but_keeps_evaluation_failures(tmp_path
 
 
 @pytest.mark.parametrize("failure", ["generation", "exception", "interrupt"])
-@pytest.mark.parametrize("num_runs", [1, 2])
-def test_failure_drains_inflight_success_into_checkpoint(tmp_path, monkeypatch, failure, num_runs):
+def test_failure_drains_inflight_success_into_checkpoint(tmp_path, monkeypatch, failure):
     benchmark = make_runner(tmp_path)
-    benchmark.config.runs.num_runs = num_runs
     started = threading.Event()
     release = threading.Event()
 
@@ -144,7 +134,7 @@ def test_failure_drains_inflight_success_into_checkpoint(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(runner, "ThreadPoolExecutor", DrainingExecutor)
 
-    def generate(task, idx):
+    def generate(task):
         if task.task_id == "T/0":
             assert started.wait(5)
             if failure == "exception":
@@ -163,13 +153,9 @@ def test_failure_drains_inflight_success_into_checkpoint(tmp_path, monkeypatch, 
     with pytest.raises(error[failure]):
         benchmark.run(model_name="m", concurrency=2, stop_on_generation_error=True)
     data = json.loads((tmp_path / "checkpoint_m.json").read_text())
-    # Only fully evaluated tasks are reusable; interrupted multi-run tasks are rerun.
     completed = [item["task_id"] for item in data["results"]]
-    if num_runs == 1:
-        assert "T/1" in completed
-        assert set(completed) <= {"T/1", "T/2"}
-    else:
-        assert completed == []
+    assert "T/1" in completed
+    assert set(completed) <= {"T/1", "T/2"}
     assert data["completed_tasks"] == data["passed_tasks"] == len(completed)
     assert data["end_time"] is None
 

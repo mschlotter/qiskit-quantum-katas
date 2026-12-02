@@ -114,6 +114,7 @@ class BenchmarkConfig:
     categories: Optional[list[str]] = None
     verbose: bool = False
     variant_label: str = ""
+    skip_task_ids: frozenset[str] = frozenset()
 
     def __post_init__(self):
         """Convert paths if needed."""

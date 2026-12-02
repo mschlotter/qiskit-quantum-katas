@@ -235,7 +235,7 @@ def test_spark_wire_requests_grading_and_model_boundaries(
     mock_completions(monkeypatch, handle)
     monkeypatch.setattr(sys, "argv", [
         "qk-benchmark", "--config", str(ROOT / "models.spark.json"), "--model", *models,
-        "--task-ids", task["task_id"], "--dataset", str(ROOT / "dataset/qiskit_quantumkatas.jsonl"),
+        "--task-ids", task["task_id"], "--dataset", "katas",
         "--temperature", "0.15", "0.85", "--instructions", str(instructions),
         "--concurrency", "2", "--base-url", "192.0.2.1:4100", "--load-timeout", "901",
         "--timeout", "620", "--output", str(output), "--quiet",
@@ -282,7 +282,7 @@ def _concurrency_run(monkeypatch, tmp_path, registry_entry, extra_args, handle):
     registry.write_text(json.dumps({"m": {"provider": "local", "model_id": "m", **registry_entry}}))
     mock_completions(monkeypatch, lambda request: handle(json.loads(request.content), tasks))
     monkeypatch.setattr(sys, "argv", [
-        "qk-benchmark", "-c", str(registry), "-m", "m", "--dataset", str(dataset),
+        "qk-benchmark", "-c", str(registry), "-m", "m", "--dataset", "katas",
         "--task-ids", *(task["task_id"] for task in tasks), "-o", str(tmp_path / "out"),
         "--quiet", "--base-url", "192.0.2.1", *extra_args,
     ])
@@ -383,7 +383,7 @@ def test_discovery_does_not_select_hosted_models(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(runner, "discover_models", discover)
     monkeypatch.setattr(sys, "argv", [
         "qk-benchmark", "--discover", "--exclude", "skip", "--all", "--dry-run",
-        "--dataset", str(ROOT / "dataset/qiskit_quantumkatas.jsonl"),
+        "--dataset", "katas",
         "--task-ids", "BasicGates/1.1",
     ])
     runner.main()
@@ -492,7 +492,7 @@ def test_rejected_effort_fails_variant_not_entire_batch(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", [
         "qk-benchmark", "--config", str(ROOT / "models.spark.json"),
         "--model", "qwen3.8-flash-next",
-        "--dataset", str(ROOT / "dataset/qiskit_quantumkatas.jsonl"),
+        "--dataset", "katas",
         "--task-ids", "BasicGates/1.1",
         "--reasoning-effort", "high", "xhigh", "--output", str(tmp_path), "--quiet",
     ])

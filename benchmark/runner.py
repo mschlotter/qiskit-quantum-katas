@@ -147,15 +147,53 @@ class Dataset:
     tasks: list[Task]
     name: str
     sha256: str
+    skipped: tuple[str, ...] = ()
 
 
-def load_dataset(path: Path) -> Dataset:
-    """Load Katas JSONL or a Qiskit HumanEval JSON array."""
+HUMAN_EVAL_ENV = "QISKIT_HUMAN_EVAL_DIR"
+KATAS_DATASET = Path(__file__).resolve().parent.parent / "dataset" / "qiskit_quantumkatas.jsonl"
+HUMAN_EVAL_DATASETS = {
+    "hevl1": "dataset_qiskit_test_human_eval.json",
+    "hevl2": "dataset_qiskit_test_human_eval_hard.json",
+}
+DATASET_CHOICES = ("katas", *HUMAN_EVAL_DATASETS)
+
+
+def load_skip_ids(path: Path) -> frozenset[str]:
+    """Read task IDs to skip: one per line, '#' starts a comment. Missing file means none."""
+    if not path.is_file():
+        return frozenset()
+    lines = (line.strip() for line in path.read_text(encoding="utf-8").splitlines())
+    return frozenset(line for line in lines if line and not line.startswith("#"))
+
+
+def resolve_dataset(name: str) -> tuple[Path, frozenset[str]]:
+    """Map a --dataset choice to its file path and the task IDs to skip."""
+    if name == "katas":
+        return KATAS_DATASET, frozenset()
+    repo = os.environ.get(HUMAN_EVAL_ENV)
+    if not repo:
+        raise ValueError(f"Set {HUMAN_EVAL_ENV} to your qiskit-human-eval checkout to use {name}")
+    root = Path(repo).expanduser()
+    path = root / "dataset" / HUMAN_EVAL_DATASETS[name]
+    if not path.is_file():
+        raise ValueError(f"{path} not found; check {HUMAN_EVAL_ENV}")
+    return path, load_skip_ids(root / "scripts" / "skip_benchmark.txt")
+
+
+def load_dataset(path: Path, skip_ids: frozenset[str] = frozenset()) -> Dataset:
+    """Load Katas JSONL or a Qiskit HumanEval JSON array, omitting tasks in skip_ids."""
     data = path.read_bytes()
     text = data.decode("utf-8")
     human_eval = text.lstrip().startswith("[")
     rows = json.loads(text) if human_eval else [json.loads(line) for line in text.splitlines()]
     if not isinstance(rows, list) or not rows:
+        raise ValueError("Dataset must contain at least one task")
+    skipped = sorted(
+        row["task_id"] for row in rows if isinstance(row, dict) and row.get("task_id") in skip_ids
+    )
+    rows = [row for row in rows if not (isinstance(row, dict) and row.get("task_id") in skip_ids)]
+    if not rows:
         raise ValueError("Dataset must contain at least one task")
     tasks = []
     editions = set()
@@ -201,7 +239,10 @@ def load_dataset(path: Path) -> Dataset:
     if len(editions) > 1:
         raise ValueError("HumanEval dataset mixes standard and hard prompts")
     name = f"qiskit-humaneval-{editions.pop()}" if human_eval else path.stem
-    return Dataset(tasks, name, hashlib.sha256(data).hexdigest())
+    digest = hashlib.sha256(data)
+    if skipped:
+        digest.update(("\nskipped:" + ",".join(skipped)).encode())
+    return Dataset(tasks, name, digest.hexdigest(), tuple(skipped))
 
 
 class BenchmarkRunner:
@@ -230,7 +271,7 @@ class BenchmarkRunner:
         if dataset_path:
             self.config.dataset_path = Path(dataset_path)
 
-        self.dataset = load_dataset(self.config.dataset_path)
+        self.dataset = load_dataset(self.config.dataset_path, self.config.skip_task_ids)
         self.tasks = [
             task for task in self.dataset.tasks
             if (not self.config.task_ids or task.task_id in self.config.task_ids)
@@ -534,6 +575,7 @@ def run_single_model_benchmark(
     verbose: bool,
     progress_queue=None,
     prompt_config: Optional[PromptConfig] = None,
+    skip_task_ids: frozenset[str] = frozenset(),
 ) -> tuple[str, Path, float]:
     """Run benchmark for a single model. Used for parallel execution."""
     # When using progress queue, don't print verbose output (use queue instead)
@@ -547,6 +589,7 @@ def run_single_model_benchmark(
         task_ids=task_ids,
         verbose=use_verbose,
         prompt=prompt_config or PromptConfig(),
+        skip_task_ids=skip_task_ids,
     )
 
     runner = BenchmarkRunner(config=config)
@@ -664,15 +707,18 @@ def main():
     parser.add_argument("--model", "-m", nargs="+", help="One or more model keys")
     parser.add_argument("--config", "-c", help="JSON config file with model definitions")
     parser.add_argument(
-        "--dataset", default="dataset/qiskit_quantumkatas.jsonl",
-        help="Katas JSONL or Qiskit HumanEval JSON dataset path",
+        "--dataset", "-d", choices=DATASET_CHOICES, default="katas",
+        help=(
+            "katas (bundled), hevl1 (HumanEval standard) or hevl2 (HumanEval hard); "
+            f"hevl1/hevl2 need {HUMAN_EVAL_ENV} and honor its scripts/skip_benchmark.txt"
+        ),
     )
     parser.add_argument("--output", "-o", default="results", help="Output directory")
     parser.add_argument("--categories", nargs="+", help="Filter by categories")
     parser.add_argument("--task-ids", nargs="+", help="Filter by task IDs")
     parser.add_argument("--quiet", "-q", action="store_true", help="Suppress task-by-task output")
     parser.add_argument(
-        "--debug", "-d", action="store_true", help="Show raw model responses for failures"
+        "--debug", action="store_true", help="Show raw model responses for failures"
     )
     parser.add_argument(
         "--list-models", "-l", nargs="?", const="__config__", metavar="spark|cloud",
@@ -849,11 +895,14 @@ def main():
     ):
         parser.error("--parallel is for hosted runs only; use --concurrency for local variants")
 
-    dataset = Path(args.dataset)
     try:
-        dataset_info = load_dataset(dataset)
+        dataset, skip_ids = resolve_dataset(args.dataset)
+        dataset_info = load_dataset(dataset, skip_ids)
     except (OSError, ValueError, KeyError) as error:
-        parser.error(f"Cannot load dataset {dataset}: {error}")
+        parser.error(f"Cannot load dataset {args.dataset}: {error}")
+    if dataset_info.skipped:
+        print(f"Skipping {len(dataset_info.skipped)} task(s) from skip_benchmark.txt: "
+              f"{', '.join(dataset_info.skipped)}", flush=True)
     tasks = [
         task for task in dataset_info.tasks
         if (not args.task_ids or task.task_id in args.task_ids)
@@ -869,7 +918,7 @@ def main():
             futures = [
                 executor.submit(
                     run_single_model_benchmark, name, models[name], dataset, output_dir,
-                    args.categories, args.task_ids, not args.quiet, None, None,
+                    args.categories, args.task_ids, not args.quiet, None, None, skip_ids,
                 )
                 for name in models_to_run
             ]
@@ -935,7 +984,7 @@ def main():
                 config = BenchmarkConfig(
                     model=model, prompt=prompt, dataset_path=dataset, output_dir=output_dir,
                     categories=args.categories, task_ids=args.task_ids, verbose=not args.quiet,
-                    variant_label=label,
+                    variant_label=label, skip_task_ids=skip_ids,
                 )
                 future = executor.submit(
                     _run_variant, model_name, config, variant, warmup_ms, args.debug,

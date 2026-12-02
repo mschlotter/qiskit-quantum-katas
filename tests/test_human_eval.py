@@ -7,7 +7,7 @@ import pytest
 from benchmark.evaluator import evaluate_solution
 from benchmark.models import GenerationResult
 from benchmark.reporter import compare_reports, generate_report
-from benchmark.runner import load_dataset, main
+from benchmark.runner import HUMAN_EVAL_DATASETS, load_dataset, main, resolve_dataset
 
 
 @pytest.fixture
@@ -26,6 +26,42 @@ def write_rows(tmp_path, rows):
     path = tmp_path / "dataset.json"
     path.write_text(json.dumps(rows), encoding="utf-8")
     return path
+
+
+def fake_repo(tmp_path, rows, name="hevl1", skip=""):
+    repo = tmp_path / "qiskit-human-eval"
+    (repo / "dataset").mkdir(parents=True)
+    (repo / "scripts").mkdir()
+    (repo / "dataset" / HUMAN_EVAL_DATASETS[name]).write_text(json.dumps(rows), encoding="utf-8")
+    if skip:
+        (repo / "scripts" / "skip_benchmark.txt").write_text(skip, encoding="utf-8")
+    return repo
+
+
+def test_resolve_dataset_uses_env_and_skip_file(human_rows, tmp_path, monkeypatch):
+    repo = fake_repo(tmp_path, human_rows, "hevl2", "# comment\n\nqiskitHumanEval/0\n")
+    monkeypatch.setenv("QISKIT_HUMAN_EVAL_DIR", str(repo))
+    path, skip = resolve_dataset("hevl2")
+    assert path == repo / "dataset" / HUMAN_EVAL_DATASETS["hevl2"]
+    assert skip == {"qiskitHumanEval/0"}
+    assert resolve_dataset("katas")[1] == frozenset()
+    monkeypatch.delenv("QISKIT_HUMAN_EVAL_DIR")
+    with pytest.raises(ValueError, match="QISKIT_HUMAN_EVAL_DIR"):
+        resolve_dataset("hevl1")
+    monkeypatch.setenv("QISKIT_HUMAN_EVAL_DIR", str(tmp_path / "missing"))
+    with pytest.raises(ValueError, match="not found"):
+        resolve_dataset("hevl1")
+
+
+def test_load_dataset_skips_tasks_and_changes_hash(human_rows, tmp_path):
+    other = dict(human_rows[0], task_id="qiskitHumanEval/1")
+    path = write_rows(tmp_path, [human_rows[0], other])
+    full = load_dataset(path)
+    skipped = load_dataset(path, frozenset({"qiskitHumanEval/1", "qiskitHumanEval/99"}))
+    assert [t.task_id for t in skipped.tasks] == ["qiskitHumanEval/0"]
+    assert skipped.skipped == ("qiskitHumanEval/1",)
+    assert skipped.sha256 != full.sha256
+    assert load_dataset(path, frozenset({"qiskitHumanEval/99"})).sha256 == full.sha256
 
 
 def test_load_standard_and_filter(human_rows, tmp_path):
@@ -178,7 +214,9 @@ def test_cli_runs_human_eval_and_records_dataset(human_rows, tmp_path, monkeypat
     if edition == "hard":
         row["prompt"] = "Return the answer using a function called answer."
         row["test"] = "from math import sqrt\n" + row["test"] + "\ncheck(answer)"
-    path = write_rows(tmp_path, human_rows)
+    repo = fake_repo(tmp_path, human_rows, "hevl2" if edition == "hard" else "hevl1")
+    path = repo / "dataset" / HUMAN_EVAL_DATASETS["hevl2" if edition == "hard" else "hevl1"]
+    monkeypatch.setenv("QISKIT_HUMAN_EVAL_DIR", str(repo))
     registry = tmp_path / "models.json"
     registry.write_text(json.dumps({"m": {"provider": "local", "model_id": "m"}}))
 
@@ -195,7 +233,7 @@ def test_cli_runs_human_eval_and_records_dataset(human_rows, tmp_path, monkeypat
     out = tmp_path / "results"
     monkeypatch.setattr(sys, "argv", [
         "qk-benchmark", "--config", str(registry), "--model", "m",
-        "--dataset", str(path), "--output", str(out), "--quiet",
+        "--dataset", "hevl2" if edition == "hard" else "hevl1", "--output", str(out), "--quiet",
     ])
     main()
     files = list(out.glob("m__*.json"))

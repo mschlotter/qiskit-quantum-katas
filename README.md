@@ -37,9 +37,9 @@ It can be overridden per model or per run; see [Use another local server](#use-a
 
 | Dataset | Tasks | Source | Select with |
 |---|---|---|---|
-| Quantum Katas (default) | 350 in 26 categories | Bundled: `dataset/qiskit_quantumkatas.jsonl` | Nothing (default) |
-| Qiskit HumanEval, standard | 151 | External checkout | `--dataset FILE` |
-| Qiskit HumanEval, hard | 151 | External checkout | `--dataset FILE` |
+| Quantum Katas (default) | 350 in 26 categories | Bundled: `dataset/qiskit_quantumkatas.jsonl` | `--dataset katas` (default) |
+| Qiskit HumanEval, standard | 151 | External checkout | `--dataset hevl1` |
+| Qiskit HumanEval, hard | 151 | External checkout | `--dataset hevl2` |
 
 ### Quantum Katas
 
@@ -49,19 +49,24 @@ See [dataset/README.md](dataset/README.md) for its format and details.
 ### Qiskit HumanEval
 
 The [Qiskit HumanEval](https://github.com/qiskit-community/qiskit-human-eval.git) datasets are not bundled.
-Clone them next to this repository and install the optional dependencies.
+Clone them anywhere and install the optional dependencies, then point `QISKIT_HUMAN_EVAL_DIR` at the checkout:
 
-Then select either edition by file path:
+```bash
+export QISKIT_HUMAN_EVAL_DIR=../qiskit-human-eval
+```
+
+Select the standard edition with `--dataset hevl1` and the hard edition with `--dataset hevl2`:
 
 ```bash
 uv run --extra human-eval qk-benchmark --model qwen3.8-flash-next \
-  --dataset ../qiskit-human-eval/dataset/dataset_qiskit_test_human_eval.json \
-  --task-ids qiskitHumanEval/0 --output results/humaneval-standard
+  --dataset hevl1 --task-ids qiskitHumanEval/0 --output results/humaneval-standard
 
 uv run --extra human-eval qk-benchmark --model qwen3.8-flash-next \
-  --dataset ../qiskit-human-eval/dataset/dataset_qiskit_test_human_eval_hard.json \
-  --task-ids qiskitHumanEval/0 --output results/humaneval-hard
+  --dataset hevl2 --task-ids qiskitHumanEval/0 --output results/humaneval-hard
 ```
+
+Task IDs listed in the checkout's `scripts/skip_benchmark.txt` (one per line, `#` for comments) are left out of both editions.
+The skipped IDs are printed at the start of a run and are included in the recorded dataset hash, so runs with different skip lists are not treated as the same dataset.
 
 Both editions contain 151 tasks with matching IDs.
 The standard edition gives imports and a function signature; the hard edition gives a natural-language request.
@@ -326,7 +331,7 @@ Most-used options, with short forms:
 | `-x` / `--concurrency N` | Max parallel requests per model |
 | `-o` / `--output DIR` | Choose the benchmark output directory |
 | `-q` / `--quiet` | Hide per-task progress |
-| `-d` / `--debug` | Show raw generated responses for failed tasks |
+| `-d` / `--dataset NAME` | Choose the dataset: `katas` (default), `hevl1` or `hevl2` |
 
 Other switches:
 
@@ -337,7 +342,7 @@ Other switches:
 | `--exclude MODEL...` | Omit discovered model IDs; requires `--discover` |
 | `--base-url HOST[:PORT]` | Override the local endpoint |
 | `--categories NAME...` / `--task-ids ID...` | Filter the tasks to run |
-| `--dataset FILE` | Use a different task dataset |
+| `--debug` | Show raw generated responses for failed tasks |
 | `--dry-run` | Preview the run without sending completion requests |
 | `--resume` | Resume from matching `checkpoint_<model>.json` files in `--output` |
 | `--max-tokens N` | Override the model's output-token limit |

@@ -71,7 +71,7 @@ Dataset validation: skill `/validate-dataset` (runs every canonical solution aga
 
 ## API keys / env
 
-Loaded from `.env` via `python-dotenv` at CLI startup. Variables: `LOCAL_API_KEY`, `LOCAL_BASE_URL`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `QISKIT_ASSISTANT_TOKEN`. Never commit `.env` or API keys; never add them to a registry.
+Loaded from `.env` via `python-dotenv` at CLI startup. Variables: `LOCAL_API_KEY`, `LOCAL_BASE_URL`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `QISKIT_ASSISTANT_TOKEN`, and `QISKIT_HUMAN_EVAL_DIR` (qiskit-human-eval checkout, needed for `--dataset hevl1`/`hevl2`). Never commit `.env` or API keys; never add them to a registry.
 
 ## When editing
 

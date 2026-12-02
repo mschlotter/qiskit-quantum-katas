@@ -49,11 +49,13 @@ See [dataset/README.md](dataset/README.md) for its format and details.
 ### Qiskit HumanEval
 
 The [Qiskit HumanEval](https://github.com/qiskit-community/qiskit-human-eval.git) datasets are not bundled.
-Clone them anywhere and install the optional dependencies, then point `QISKIT_HUMAN_EVAL_DIR` at the checkout:
+Clone them anywhere and install the optional dependencies, then point `QISKIT_HUMAN_EVAL_DIR` at the checkout, either in `.env` (see `.env.example`) or in your shell:
 
 ```bash
-export QISKIT_HUMAN_EVAL_DIR=../qiskit-human-eval
+export QISKIT_HUMAN_EVAL_DIR=/path/to/qiskit-human-eval
 ```
+
+Use an absolute path: a relative one is resolved from the directory you run the command in.
 
 Select the standard edition with `--dataset hevl1` and the hard edition with `--dataset hevl2`:
 

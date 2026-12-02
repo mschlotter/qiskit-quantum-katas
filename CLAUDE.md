@@ -64,7 +64,7 @@ Dataset validation: skill `/validate-dataset` (runs every canonical solution aga
 - **Aggregation** (`--aggregate`): `majority` (default, >50%), `any` (pass@k), `all` (strict).
 - **Temperatures** per model live in its registry; some reasoning models require `temperature=1.0` — don't silently normalize.
 - **`--parallel`** runs each hosted model in its own worker process. Don't assume shared state.
-- **Results are append-safe via checkpoints** — `checkpoint_<model>.json` / `checkpoint_<vendor>/` enables resume. Delete to force rerun; otherwise completed tasks are skipped.
+- **Checkpoints** — pass `--resume` to reuse completed tasks from matching `checkpoint_<model>[__<variant>].json` files in the output directory. Full compatibility metadata is required; older checkpoints are rejected. Without `--resume`, a fresh run starts.
 - **Evaluator sandboxing** uses `multiprocessing` with captured stdout — don't replace with `exec()` in-process, you'll leak state between tasks.
 
 ## API keys / env

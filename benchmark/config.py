@@ -99,7 +99,6 @@ class RunConfig:
 
     num_runs: int = 1  # Number of runs per task
     temperatures: list[float] = field(default_factory=lambda: [0.0])  # Temperatures to test
-    seed: Optional[int] = None  # Base seed for reproducibility
     aggregate_method: str = "majority"  # How to aggregate: "majority", "any", "all"
     vary_temperature: bool = True
 
@@ -108,10 +107,7 @@ class RunConfig:
 class EvaluationConfig:
     """Configuration for code evaluation."""
 
-    check_syntax: bool = True
-    run_tests: bool = True
     timeout_seconds: float = 30.0
-    max_retries: int = 3
 
 
 @dataclass

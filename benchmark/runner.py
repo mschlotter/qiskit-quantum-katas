@@ -310,23 +310,34 @@ class BenchmarkRunner:
                 f"Checkpoint {checkpoint_path} is for model '{data.get('model_id')}', "
                 f"not '{results.model_id}'"
             )
+        if data.get("provider") != results.provider:
+            raise ValueError(f"Checkpoint {checkpoint_path} provider mismatch")
 
         saved_settings = data.get("run_settings") or {}
         current_settings = results.run_settings or {}
         for key in (
             "dataset_sha256",
             "num_runs",
+            "aggregate",
+            "vary_temperature",
+            "temperatures",
             "temperature",
             "reasoning_effort",
-            "instructions_sha256",
+            "system_prompt_sha256",
             "max_tokens",
+            "extra_body",
+            "evaluation_timeout",
         ):
-            if key in saved_settings and key in current_settings:
-                if saved_settings[key] != current_settings[key]:
-                    raise ValueError(
-                        f"Checkpoint {checkpoint_path} mismatch on '{key}': "
-                        f"{saved_settings[key]!r} != {current_settings[key]!r}"
-                    )
+            if key not in saved_settings:
+                raise ValueError(
+                    f"Checkpoint {checkpoint_path} lacks compatibility field '{key}'. "
+                    "Restart without --resume in a new output directory."
+                )
+            if saved_settings[key] != current_settings[key]:
+                raise ValueError(
+                    f"Checkpoint {checkpoint_path} mismatch on '{key}': "
+                    f"{saved_settings[key]!r} != {current_settings[key]!r}"
+                )
 
         if isinstance(data.get("start_time"), str):
             results.start_time = data["start_time"]
@@ -399,12 +410,24 @@ class BenchmarkRunner:
             results=[],
             start_time=datetime.now().isoformat(),
             run_settings={
+                **(run_settings or {}),
                 "num_runs": num_runs,
                 "aggregate": self.config.runs.aggregate_method,
                 "vary_temperature": self.config.runs.vary_temperature and num_runs > 1,
                 "dataset": self.dataset.name,
                 "dataset_sha256": self.dataset.sha256,
-                **(run_settings or {}),
+                "temperatures": (
+                    self.config.runs.temperatures
+                    if self.config.runs.vary_temperature and num_runs > 1 else []
+                ),
+                "temperature": self.model_config.temperature,
+                "reasoning_effort": self.model_config.reasoning_effort,
+                "system_prompt_sha256": hashlib.sha256(
+                    self.config.prompt.get_system_prompt().encode()
+                ).hexdigest(),
+                "max_tokens": self.model_config.max_tokens,
+                "extra_body": self.model_config.extra_body,
+                "evaluation_timeout": self.config.evaluation.timeout_seconds,
             },
         )
 
@@ -434,6 +457,8 @@ class BenchmarkRunner:
                     break
                 if limiter:
                     with limiter:
+                        if cancelled.is_set():
+                            break
                         all_runs.append(self._run_single_task(task, run_idx))
                 else:
                     all_runs.append(self._run_single_task(task, run_idx))
@@ -444,32 +469,53 @@ class BenchmarkRunner:
 
         if pending_tasks:
             executor = ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(pending_tasks))))
+            futures = {}
+            recorded = set()
+
+            def record_future(future):
+                if future.cancelled() or future in recorded:
+                    return
+                all_runs = future.result()
+                if len(all_runs) != num_runs:
+                    return
+                if stop_on_generation_error and any(g.error for g, _ in all_runs):
+                    return
+                recorded.add(future)
+                self._record(
+                    results, futures[future], all_runs, verbose, debug,
+                    progress_callback, model_name,
+                )
+
             try:
                 futures = {executor.submit(run_task, task): task for task in pending_tasks}
                 for future in as_completed(futures):
+                    if future.cancelled():
+                        continue
                     task = futures[future]
                     all_runs = future.result()
                     failure = next((g.error for g, _ in all_runs if g.error), None)
                     if stop_on_generation_error and failure:
                         for pending in futures:
                             pending.cancel()
-                        executor.shutdown(wait=True)
-                        results.results.sort(key=lambda r: order[r.task_id])
-                        results.save(checkpoint_path)
                         raise RuntimeError(f"{task.task_id}: generation failed: {failure}")
-                    if len(all_runs) < num_runs:
-                        continue  # interrupted by another task's generation error
-                    self._record(
-                        results, task, all_runs, verbose, debug, progress_callback, model_name,
-                    )
+                    record_future(future)
                     if results.completed_tasks % self.config.checkpoint_interval == 0:
                         results.results.sort(key=lambda r: order[r.task_id])
                         results.save(checkpoint_path)
+                results.end_time = datetime.now().isoformat()
             finally:
+                cancelled.set()
                 executor.shutdown(wait=True, cancel_futures=True)
+                for future in futures:
+                    if not future.cancelled() and future.exception() is None:
+                        record_future(future)
+                results.results.sort(key=lambda r: order[r.task_id])
+                results.save(checkpoint_path)
 
         results.results.sort(key=lambda r: order[r.task_id])
-        results.end_time = datetime.now().isoformat()
+        if not pending_tasks:
+            results.end_time = datetime.now().isoformat()
+            results.save(checkpoint_path)
         return results
 
     def _record(

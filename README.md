@@ -188,6 +188,10 @@ The full settings and instruction hash remain in the JSON.
 Existing results keep their original names.
 Partial progress is periodically written to checkpoint files.
 Pass `--resume` to continue an interrupted run from matching `checkpoint_<model>.json` files in `--output` (completed tasks are skipped; dataset, model, and variant settings must match).
+Checkpoints also include completed in-flight tasks when a run stops and are updated at the end of a successful run.
+Resume validates the full prompt, generation settings, evaluation timeout, and scoring settings (including aggregation and temperature variation).
+Request timeout and concurrency may change on resume.
+Older checkpoints without the required compatibility fields are rejected rather than silently mixing results; start a fresh run in a new output directory.
 Checkpoints and summary files from older ablation runs are excluded from comparisons.
 
 ### Compare results

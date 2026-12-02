@@ -226,7 +226,7 @@ def test_spark_wire_requests_grading_and_model_boundaries(
         requests.append((str(request.url), body, request.extensions["timeout"]["read"]))
         if body["max_tokens"] == 1:
             if body["model"] == models[1]:
-                boundary.extend(output.glob("*.json"))
+                    boundary.extend(output.glob(f"{models[0]}__*.json"))
         else:
             # A serial scheduler cannot pass this barrier. Transport is entirely in memory.
             rendezvous.wait(timeout=10)
@@ -255,7 +255,10 @@ def test_spark_wire_requests_grading_and_model_boundaries(
             assert system["role"] == "system" and system["content"].endswith("Use Qiskit circuits.")
             assert user == {"role": "user", "content": task["prompt"]}
 
-    results = [json.loads(p.read_bytes()) for p in output.glob("*.json")]
+    results = [
+        json.loads(p.read_bytes()) for p in output.glob("*.json")
+        if not p.name.startswith("checkpoint_")
+    ]
     assert len(results) == 4
     expected_digest = hashlib.sha256(instructions.read_bytes()).hexdigest()
     for model in models:

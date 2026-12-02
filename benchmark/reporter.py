@@ -6,6 +6,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import NormalDist
 from typing import Optional
 
 # =============================================================================
@@ -29,12 +30,11 @@ def wilson_score_interval(
     Returns:
         (lower_bound, upper_bound) tuple
     """
+    _validate_counts(successes, trials, confidence)
     if trials == 0:
         return (0.0, 0.0)
 
-    # Z-score for confidence level (95% -> 1.96)
-    z_scores = {0.90: 1.645, 0.95: 1.96, 0.99: 2.576}
-    z = z_scores.get(confidence, 1.96)
+    z = NormalDist().inv_cdf((1 + confidence) / 2)
 
     p = successes / trials
     denominator = 1 + z**2 / trials
@@ -48,20 +48,40 @@ def wilson_score_interval(
 def clopper_pearson_interval(
     successes: int, trials: int, confidence: float = 0.95
 ) -> tuple[float, float]:
-    """Calculate confidence interval using Wilson score (n < 30) or normal approximation."""
+    """Calculate an exact two-sided binomial confidence interval.
+
+    Args:
+        successes: Number of successes.
+        trials: Number of trials.
+        confidence: Confidence level between zero and one.
+
+    Returns:
+        Lower and upper confidence bounds.
+    """
+    _validate_counts(successes, trials, confidence)
     if trials == 0:
         return (0.0, 0.0)
+    from scipy.special import betaincinv
 
-    # For small samples, fall back to Wilson which is more practical
-    if trials < 30:
-        return wilson_score_interval(successes, trials, confidence)
+    alpha = (1 - confidence) / 2
+    lower = betaincinv(successes, trials - successes + 1, alpha) if successes else 0.0
+    upper = (
+        betaincinv(successes + 1, trials - successes, 1 - alpha)
+        if successes < trials else 1.0
+    )
+    return float(lower), float(upper)
 
-    # Normal approximation for large samples
-    p = successes / trials
-    se = math.sqrt(p * (1 - p) / trials)
-    z = 1.96 if confidence == 0.95 else 1.645 if confidence == 0.90 else 2.576
 
-    return (max(0.0, p - z * se), min(1.0, p + z * se))
+def _validate_counts(successes: int, trials: int, confidence: float = 0.95) -> None:
+    """Reject invalid binomial counts and confidence levels."""
+    if (
+        isinstance(successes, bool) or not isinstance(successes, int)
+        or isinstance(trials, bool) or not isinstance(trials, int)
+        or not 0 <= successes <= trials
+    ):
+        raise ValueError("Counts must be integers with 0 <= successes <= trials")
+    if not 0 < confidence < 1:
+        raise ValueError("Confidence must be between zero and one")
 
 
 def pass_at_k(n: int, c: int, k: int) -> float:
@@ -80,6 +100,9 @@ def pass_at_k(n: int, c: int, k: int) -> float:
     Returns:
         Estimated pass@k probability
     """
+    _validate_counts(c, n)
+    if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= n:
+        raise ValueError("k must be an integer with 1 <= k <= n")
     if n - c < k:
         return 1.0
     return 1.0 - math.prod((n - c - i) / (n - i) for i in range(k))
@@ -108,13 +131,11 @@ class StatisticalMetrics:
     ci_lower: float  # 95% confidence interval lower bound
     ci_upper: float  # 95% confidence interval upper bound
     n_samples: int
-    pass_at_1: Optional[float] = None
-    pass_at_3: Optional[float] = None
-    pass_at_5: Optional[float] = None
 
     @classmethod
-    def from_pass_counts(cls, passed: int, total: int, num_runs: int = 1) -> "StatisticalMetrics":
+    def from_pass_counts(cls, passed: int, total: int) -> "StatisticalMetrics":
         """Create metrics from pass/fail counts."""
+        _validate_counts(passed, total)
         if total == 0:
             return cls(
                 mean=0.0, std=0.0, variance=0.0,
@@ -124,14 +145,9 @@ class StatisticalMetrics:
         mean = passed / total
         ci_lower, ci_upper = wilson_score_interval(passed, total)
 
-        # For single runs, variance is estimated from binomial proportion
-        variance = mean * (1 - mean) / total if total > 0 else 0.0
+        # Bernoulli outcome variance; standard error is std / sqrt(n_samples).
+        variance = mean * (1 - mean)
         std = math.sqrt(variance)
-
-        # Calculate pass@k if we have run information
-        pass_at_1 = mean
-        pass_at_3 = pass_at_k(num_runs, passed, 3) if num_runs >= 3 else None
-        pass_at_5 = pass_at_k(num_runs, passed, 5) if num_runs >= 5 else None
 
         return cls(
             mean=mean,
@@ -140,9 +156,6 @@ class StatisticalMetrics:
             ci_lower=ci_lower,
             ci_upper=ci_upper,
             n_samples=total,
-            pass_at_1=pass_at_1,
-            pass_at_3=pass_at_3,
-            pass_at_5=pass_at_5,
         )
 
     @classmethod
@@ -154,16 +167,20 @@ class StatisticalMetrics:
                 ci_lower=0.0, ci_upper=0.0, n_samples=0
             )
 
+        if any(not 0 <= rate <= 1 for rate in pass_rates):
+            raise ValueError("Pass rates must be between zero and one")
         n = len(pass_rates)
         mean = sum(pass_rates) / n
         variance = calculate_variance(pass_rates)
         std = math.sqrt(variance)
 
-        # CI from t-distribution approximation (using z for simplicity)
+        # A single observation cannot estimate between-run uncertainty.
         se = std / math.sqrt(n) if n > 0 else 0
-        z = 1.96
-        ci_lower = max(0.0, mean - z * se)
-        ci_upper = min(1.0, mean + z * se)
+        from scipy.special import stdtrit
+
+        critical = float(stdtrit(n - 1, 0.975)) if n > 1 else 0.0
+        ci_lower = max(0.0, mean - critical * se) if n > 1 else 0.0
+        ci_upper = min(1.0, mean + critical * se) if n > 1 else 1.0
 
         return cls(
             mean=mean,
@@ -200,9 +217,8 @@ def mcnemar_test(model_a_correct: list[bool], model_b_correct: list[bool]) -> tu
     # McNemar's test with continuity correction
     chi_sq = (abs(b - c) - 1) ** 2 / (b + c)
 
-    # Approximate p-value using chi-squared distribution with 1 df
-    # Using simple approximation
-    p_value = math.exp(-chi_sq / 2) if chi_sq < 10 else 0.001
+    # Survival function of chi-square with one degree of freedom.
+    p_value = math.erfc(math.sqrt(chi_sq / 2))
 
     return (chi_sq, p_value)
 
@@ -703,8 +719,8 @@ def format_statistical_comparison(
     # Add note about confidence intervals
     lines.extend([
         "",
-        "*Note: 95% CI calculated using Wilson score interval, "
-        "which provides accurate coverage even for small samples and proportions near 0 or 1.*",
+        "*95% CI: Wilson score for task proportions; "
+        "Student's t for repeated-run means (unestimable from a single run).*",
         "",
     ])
 

@@ -2,7 +2,7 @@
 """Run one task against a model defined in a models.*.json registry.
 
 Usage (from the repository root):
-    uv run python examples/run_benchmark.py
+    uv run python scripts/run_benchmark.py
 
 Needs a reachable endpoint for the model (see LOCAL_BASE_URL / LOCAL_API_KEY in .env).
 Edit the model name and task_ids below; remove task_ids to run the whole dataset.

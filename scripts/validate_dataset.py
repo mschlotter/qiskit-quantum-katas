@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Check that every canonical solution passes its own test.
 
-Usage: uv run python examples/validate_dataset.py [CATEGORY]
+Usage: uv run python scripts/validate_dataset.py [CATEGORY]
 """
 
 import sys
 from pathlib import Path
 
+from benchmark.dataset import load_dataset
 from benchmark.evaluator import evaluate_solution
-from benchmark.runner import load_dataset
 
 DATASET = Path("dataset/qiskit_quantumkatas.jsonl")
 

@@ -22,7 +22,7 @@ Benchmark harness that evaluates LLMs on 350 Qiskit-translated Quantum Katas tas
 - [dataset/qiskit_quantumkatas.jsonl](dataset/qiskit_quantumkatas.jsonl) — 350 tasks, one per line
 - [models.spark.json](models.spark.json) and [models.cloud.json](models.cloud.json) — example model registries
 - [results/](results/) — result JSON and checkpoints, grouped by the selected output directory
-- [examples/run_benchmark.py](examples/run_benchmark.py) — Python API example
+- [scripts/run_benchmark.py](scripts/run_benchmark.py) — Python API example
 
 ## Tooling
 

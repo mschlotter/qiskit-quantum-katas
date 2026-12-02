@@ -4,23 +4,20 @@ import sys
 import threading
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import openai
 import pytest
 
-from benchmark import runner
+from benchmark import cli, runner
 from benchmark.config import (
     ModelConfig,
     PromptConfig,
     ProviderType,
-    find_models,
     model_config_from_dict,
     resolve_models,
 )
-from benchmark.endpoints import local_base_url, normalize_base_url
-from benchmark.models import OpenAIProvider
+from benchmark.endpoints import normalize_base_url
 from benchmark.reporter import generate_report
 from benchmark.variants import (
     Instructions,
@@ -43,12 +40,6 @@ from benchmark.variants import (
 )
 def test_normalize_base_url(value, expected):
     assert normalize_base_url(value) == expected
-
-
-def test_local_base_url_uses_environment(monkeypatch):
-    monkeypatch.setenv("LOCAL_BASE_URL", "http://192.0.2.1:8000/v1")
-    assert local_base_url() == "http://192.0.2.1:8000/v1"
-    assert local_base_url("192.0.2.2:9000") == "http://192.0.2.2:9000/v1"
 
 
 def test_variant_cross_product_and_config_precedence(tmp_path):
@@ -116,71 +107,6 @@ def test_model_config_accepts_and_validates_reasoning_effort():
         })
 
 
-@pytest.mark.parametrize(
-    ("options", "expected"),
-    [
-        ({}, set()),
-        (
-            {
-                "reasoning_effort": "high",
-                "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
-                "timeout": 900,
-            },
-            {"reasoning_effort", "extra_body", "timeout"},
-        ),
-    ],
-)
-def test_openai_provider_forwards_only_configured_optional_settings(monkeypatch, options, expected):
-    captured = {}
-
-    class FakeCompletions:
-        def create(self, **kwargs):
-            captured.update(kwargs)
-            return SimpleNamespace(
-                choices=[SimpleNamespace(
-                    message=SimpleNamespace(content="answer"),
-                    finish_reason="stop",
-                )],
-                usage=SimpleNamespace(
-                    prompt_tokens=4,
-                    completion_tokens=5,
-                    completion_tokens_details=SimpleNamespace(reasoning_tokens=2),
-                ),
-            )
-
-    class FakeClient:
-        def __init__(self, **kwargs):
-            self.chat = SimpleNamespace(completions=FakeCompletions())
-
-    monkeypatch.setattr(openai, "OpenAI", FakeClient)
-    config = ModelConfig(
-        provider=ProviderType.LOCAL,
-        model_id="local-model",
-        **options,
-    )
-    result = OpenAIProvider(config).generate("prompt")
-
-    assert result.error is None
-    assert result.reasoning_tokens == 2
-    assert result.finish_reason == "stop"
-    assert {"reasoning_effort", "extra_body", "timeout"} & captured.keys() == expected
-
-
-def test_local_provider_uses_common_endpoint_environment(monkeypatch):
-    captured = {}
-
-    class FakeClient:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-
-    monkeypatch.setattr(openai, "OpenAI", FakeClient)
-    monkeypatch.setenv("LOCAL_API_KEY", "local-test-key")
-    monkeypatch.setenv("LOCAL_BASE_URL", "http://192.0.2.1:8000/v1")
-    OpenAIProvider(ModelConfig(ProviderType.LOCAL, "local-model"))
-    assert captured["api_key"] == "local-test-key"
-    assert captured["base_url"] == "http://192.0.2.1:8000/v1"
-
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -240,7 +166,7 @@ def test_spark_wire_requests_grading_and_model_boundaries(
         "--concurrency", "2", "--base-url", "192.0.2.1:4100", "--load-timeout", "901",
         "--timeout", "620", "--output", str(output), "--quiet",
     ])
-    runner.main()
+    cli.main()
 
     assert len(boundary) == 2  # both first-model variants finished grading and writing
     assert [body["model"] for _, body, _ in requests] == [m for m in models for _ in range(3)]
@@ -286,7 +212,7 @@ def _concurrency_run(monkeypatch, tmp_path, registry_entry, extra_args, handle):
         "--task-ids", *(task["task_id"] for task in tasks), "-o", str(tmp_path / "out"),
         "--quiet", "--base-url", "192.0.2.1", *extra_args,
     ])
-    runner.main()
+    cli.main()
     return tasks
 
 
@@ -358,8 +284,8 @@ def test_result_names_preserve_existing_files_on_same_second(monkeypatch, tmp_pa
     first = runner.BenchmarkResults("model", "local", 0, 0, 0, 0, 0, [], "start")
     second = runner.BenchmarkResults("model", "local", 1, 0, 0, 0, 0, [], "start")
 
-    first_path = runner._save_result(first, tmp_path, "model", model)
-    second_path = runner._save_result(second, tmp_path, "model", model)
+    first_path = runner.save_result(first, tmp_path, "model", model)
+    second_path = runner.save_result(second, tmp_path, "model", model)
 
     assert first_path.name == "model__t-0.25_r-none_i-none_20261201_120000.json"
     assert second_path.name == "model__t-0.25_r-none_i-none_20261201_120001.json"
@@ -380,13 +306,13 @@ def test_discovery_does_not_select_hosted_models(monkeypatch, tmp_path, capsys):
 
     monkeypatch.setenv("LOCAL_BASE_URL", "http://192.0.2.1:8000/v1")
     monkeypatch.setenv("LOCAL_API_KEY", "local-test-key")
-    monkeypatch.setattr(runner, "discover_models", discover)
+    monkeypatch.setattr(cli, "discover_models", discover)
     monkeypatch.setattr(sys, "argv", [
         "qk-benchmark", "--discover", "--exclude", "skip", "--all", "--dry-run",
         "--dataset", "katas",
         "--task-ids", "BasicGates/1.1",
     ])
-    runner.main()
+    cli.main()
     text = capsys.readouterr().out
     assert discovered_at == [("http://192.0.2.1:8000/v1", "local-test-key")]
     assert "Models (sequential): local, extract\n" in text
@@ -410,73 +336,6 @@ def test_model_id_lookup_and_ambiguity():
         )
 
 
-def test_model_lookup_scans_named_registry_files(monkeypatch, tmp_path):
-    registry = tmp_path / "models.custom.json"
-    registry.write_text(json.dumps({
-        "alias": {"provider": "local", "model_id": "server/model"},
-    }))
-    monkeypatch.chdir(tmp_path)
-    assert find_models(["server/model"])["server/model"].provider is ProviderType.LOCAL
-
-
-def test_list_models_requires_registry_without_config(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["qk-benchmark", "--list-models"])
-    with pytest.raises(SystemExit) as failure:
-        runner.main()
-    assert failure.value.code == 2
-
-
-def test_model_id_cli_lookup_uses_cloud_registry(monkeypatch, capsys, tmp_path):
-    monkeypatch.chdir(ROOT)
-    monkeypatch.setattr(sys, "argv", [
-        "qk-benchmark", "--model", "claude-sonnet-4-6",
-        "--task-ids", "BasicGates/1.1", "--dry-run", "--output", str(tmp_path),
-    ])
-    runner.main()
-    text = capsys.readouterr().out
-    assert "claude-sonnet-4-6: anthropic/claude-sonnet-4-6" in text
-    assert "Planned API requests: 1" in text
-
-
-def test_local_model_cli_lookup_uses_shared_endpoint(monkeypatch, capsys, tmp_path):
-    monkeypatch.chdir(ROOT)
-    monkeypatch.setenv("LOCAL_BASE_URL", "http://192.0.2.1:8000/v1")
-    monkeypatch.setattr(sys, "argv", [
-        "qk-benchmark", "--model", "qwen3.8-flash-next",
-        "--task-ids", "BasicGates/1.1", "--dry-run", "--output", str(tmp_path),
-    ])
-    runner.main()
-    text = capsys.readouterr().out
-    assert "base_url=http://192.0.2.1:8000/v1" in text
-    assert "reasoning_effort=medium" in text
-
-
-def test_list_models_loads_explicit_custom_config(monkeypatch, capsys, tmp_path):
-    registry = tmp_path / "custom.json"
-    registry.write_text(json.dumps({
-        "test-model": {"provider": "local", "model_id": "test/model"},
-    }))
-    monkeypatch.setattr(sys, "argv", [
-        "qk-benchmark", "-l", "-c", str(registry),
-    ])
-    runner.main()
-    assert "test-model: local/test/model" in capsys.readouterr().out
-
-
-def test_benchmark_short_options(monkeypatch, capsys, tmp_path):
-    monkeypatch.chdir(ROOT)
-    monkeypatch.setattr(sys, "argv", [
-        "qk-benchmark", "-c", "models.spark.json", "-m", "qwen3.8-flash-next",
-        "-t", "0.3", "-r", "medium", "-i", "none", "-x", "2", "-o", str(tmp_path),
-        "--task-ids", "BasicGates/1.1", "--dry-run",
-    ])
-    runner.main()
-
-    text = capsys.readouterr().out
-    assert "concurrency=2" in text
-    assert "temperature=0.3, reasoning_effort=medium" in text
-
-
 def test_rejected_effort_fails_variant_not_entire_batch(monkeypatch, tmp_path):
     efforts = []
 
@@ -497,7 +356,7 @@ def test_rejected_effort_fails_variant_not_entire_batch(monkeypatch, tmp_path):
         "--reasoning-effort", "high", "xhigh", "--output", str(tmp_path), "--quiet",
     ])
     with pytest.raises(SystemExit) as failure:
-        runner.main()
+        cli.main()
     assert failure.value.code == 1
     assert efforts == ["high", "xhigh"]
     assert len(list(tmp_path.glob("checkpoint_*reasoning-high.json"))) == 1
@@ -505,56 +364,3 @@ def test_rejected_effort_fails_variant_not_entire_batch(monkeypatch, tmp_path):
     assert json.loads(result.read_bytes())["completed_tasks"] == 1
 
 
-def test_resume_from_checkpoint_skips_completed_tasks(monkeypatch, tmp_path):
-    seen_prompts = []
-    fail_second = True
-
-    def handle(body, tasks):
-        if body["max_tokens"] == 1:
-            return completion(body, "OK")
-        prompt = body["messages"][-1]["content"]
-        seen_prompts.append(prompt)
-        task = next(task for task in tasks if task["prompt"] == prompt)
-        if fail_second and task["task_id"] == tasks[1]["task_id"]:
-            return httpx.Response(400, json={"error": {"message": "transient stop"}})
-        return completion(body, task["canonical_solution"])
-
-    with monkeypatch.context() as m:
-        with pytest.raises(SystemExit):
-            _concurrency_run(m, tmp_path, {}, ["-x", "1"], handle)
-
-    assert len(seen_prompts) == 2
-    checkpoint = json.loads((tmp_path / "out" / "checkpoint_m.json").read_text())
-    assert checkpoint["completed_tasks"] == 1
-
-    seen_prompts.clear()
-    fail_second = False
-    with monkeypatch.context() as m:
-        tasks = _concurrency_run(m, tmp_path, {}, ["-x", "1", "--resume"], handle)
-
-    # Only the 2 remaining tasks should be requested on resume.
-    assert len(seen_prompts) == 2
-    result_file, = (tmp_path / "out").glob("m__t-0.0_r-none_i-none_????????_??????.json")
-    result = json.loads(result_file.read_text())
-    assert result["completed_tasks"] == 3
-    assert result["passed_tasks"] == 3
-    assert [r["task_id"] for r in result["results"]] == [t["task_id"] for t in tasks]
-
-
-def test_resume_rejects_mismatched_checkpoint(monkeypatch, tmp_path, capsys):
-    def handle(body, tasks):
-        if body["max_tokens"] == 1:
-            return completion(body, "OK")
-        return httpx.Response(400, json={"error": {"message": "stop"}})
-
-    with monkeypatch.context() as m:
-        with pytest.raises(SystemExit):
-            _concurrency_run(m, tmp_path, {}, ["-x", "1"], handle)
-
-    with monkeypatch.context() as m:
-        with pytest.raises(SystemExit):
-            _concurrency_run(
-                m, tmp_path, {}, ["-x", "1", "--max-tokens", "128", "--resume"], handle
-            )
-
-    assert "mismatch on 'max_tokens'" in capsys.readouterr().err

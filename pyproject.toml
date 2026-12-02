@@ -36,7 +36,7 @@ human-eval = [
 ]
 
 [project.scripts]
-qk-benchmark = "benchmark.runner:main"
+qk-benchmark = "benchmark.cli:main"
 qk-compare = "benchmark.reporter:main"
 
 [build-system]

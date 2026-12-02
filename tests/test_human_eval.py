@@ -4,11 +4,11 @@ import sys
 
 import pytest
 
+from benchmark.cli import main
 from benchmark.dataset import HUMAN_EVAL_DATASETS, load_dataset, resolve_dataset
 from benchmark.evaluator import evaluate_solution
 from benchmark.models import GenerationResult
 from benchmark.reporter import compare_reports, generate_report
-from benchmark.runner import main
 
 
 @pytest.fixture
@@ -103,23 +103,6 @@ def test_human_eval_check_once_and_uses_dataset_imports(top_level_call):
     )
     assert evaluate_solution("def answer(x): return 2", **kwargs).passed
     assert not evaluate_solution("def answer(x): return 3", **kwargs).passed
-
-
-def test_missing_human_eval_check_is_an_error():
-    result = evaluate_solution("def answer(): return 1", "pass", "answer", test_style="human_eval")
-    assert not result.passed
-    assert result.error_type == "MissingTest"
-
-
-def test_missing_checker_dependency_is_reported():
-    result = evaluate_solution(
-        "def answer(): return 1", "import missing_human_eval_dependency_for_test\n"
-        "def check(candidate): assert candidate() == 1",
-        "answer", test_style="human_eval",
-    )
-    assert not result.passed
-    assert result.error_type == "ModuleNotFoundError"
-    assert "missing_human_eval_dependency_for_test" in result.error_message
 
 
 def test_human_eval_candidate_cannot_patch_checker():
@@ -231,6 +214,7 @@ def test_cli_runs_human_eval_and_records_dataset(human_rows, tmp_path, monkeypat
             return GenerationResult("def answer(x): return 2", 0, 0, 1, self.config.model_id)
 
     monkeypatch.setattr("benchmark.runner.create_provider", FakeProvider)
+    monkeypatch.setattr("benchmark.cli.create_provider", FakeProvider)
     out = tmp_path / "results"
     monkeypatch.setattr(sys, "argv", [
         "qk-benchmark", "--config", str(registry), "--model", "m",

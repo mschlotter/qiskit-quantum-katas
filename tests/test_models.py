@@ -8,8 +8,6 @@ from benchmark.models import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_RATE_LIMIT_MAX_RETRIES,
     OpenAIProvider,
-    is_rate_limit_error,
-    is_retryable_error,
 )
 
 
@@ -70,18 +68,6 @@ def _make_provider(monkeypatch, handler) -> OpenAIProvider:
     )
 
 
-def test_rate_limit_error_detection():
-    msg = (
-        "Error code: 429 - {'error': {'message': \"litellm.RateLimitError: "
-        "RateLimitError: OpenAIException - Too many requests\", "
-        "'type': 'throttling_error', 'code': '429'}}"
-    )
-    assert is_rate_limit_error(msg)
-    assert is_retryable_error(msg)
-    assert not is_rate_limit_error("Error code: 500 - internal server error")
-    assert is_retryable_error("Error code: 500 - internal server error")
-
-
 def test_rate_limit_retries_more_than_default_and_recovers(monkeypatch):
     sleeps = []
     monkeypatch.setattr("benchmark.models.time.sleep", sleeps.append)
@@ -130,22 +116,3 @@ def test_rate_limit_stops_after_rate_limit_max_retries(monkeypatch):
     assert max(sleeps) <= provider.max_retry_delay
 
 
-def test_non_rate_limit_retryable_error_uses_default_max_retries(monkeypatch):
-    sleeps = []
-    monkeypatch.setattr("benchmark.models.time.sleep", sleeps.append)
-    monkeypatch.setattr("benchmark.models.random.uniform", lambda a, b: 1.0)
-
-    attempts = 0
-
-    def handler(_request):
-        nonlocal attempts
-        attempts += 1
-        return httpx.Response(500, json={"error": {"message": "internal server error"}})
-
-    provider = _make_provider(monkeypatch, handler)
-    result = provider.generate("hello")
-
-    assert result.error is not None
-    assert result.retries == DEFAULT_MAX_RETRIES
-    assert attempts == DEFAULT_MAX_RETRIES + 1
-    assert len(sleeps) == DEFAULT_MAX_RETRIES

@@ -11,7 +11,9 @@ Benchmark harness that evaluates LLMs on 350 Qiskit-translated Quantum Katas tas
 - [benchmark/](benchmark/) — harness package (installed as `benchmark`)
   - [config.py](benchmark/config.py) — `ModelConfig`, `ProviderType`, `SYSTEM_PROMPT`, JSON model loading
   - [models.py](benchmark/models.py) — clients for direct cloud APIs and local OpenAI-compatible APIs
-  - [runner.py](benchmark/runner.py) — `BenchmarkRunner`, `qk-benchmark` CLI (`main()`)
+  - [runner.py](benchmark/runner.py) — `BenchmarkRunner`, checkpoints, result saving
+  - [cli.py](benchmark/cli.py) — `qk-benchmark` CLI (`main()`)
+  - [dataset.py](benchmark/dataset.py) — dataset loading, `hevl1`/`hevl2` resolution, skip list
   - [variants.py](benchmark/variants.py) — per-model setting sweeps and instruction-file injection
   - [endpoints.py](benchmark/endpoints.py) — local endpoint URL normalization and model discovery
   - [evaluator.py](benchmark/evaluator.py) — code extraction + test execution with a timeout

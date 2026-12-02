@@ -1,4 +1,6 @@
-"""Tests for provider retry and rate-limit handling."""
+"""Tests for provider retry, rate-limit, and streaming handling."""
+
+import json
 
 import httpx
 import openai
@@ -29,23 +31,35 @@ def _litellm_429_response() -> httpx.Response:
     )
 
 
-def _ok_response(model_id: str) -> httpx.Response:
-    return httpx.Response(
-        200,
-        json={
+def _ok_response(model_id: str, parts: tuple[str, ...] = ("ok",), usage: dict | None = None):
+    chunks = [
+        {
             "id": "test",
-            "object": "chat.completion",
+            "object": "chat.completion.chunk",
             "created": 1,
             "model": model_id,
-            "choices": [
-                {
-                    "index": 0,
-                    "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": "ok"},
-                }
-            ],
-        },
-    )
+            "choices": [{"index": 0, "delta": {"content": part}, "finish_reason": None}],
+        }
+        for part in parts
+    ]
+    chunks.append({
+        "id": "test",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": model_id,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+    })
+    if usage is not None:
+        chunks.append({
+            "id": "test",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": model_id,
+            "choices": [],
+            "usage": usage,
+        })
+    sse = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+    return httpx.Response(200, content=sse.encode(), headers={"content-type": "text/event-stream"})
 
 
 def _make_provider(monkeypatch, handler) -> OpenAIProvider:
@@ -113,6 +127,61 @@ def test_rate_limit_stops_after_rate_limit_max_retries(monkeypatch):
     assert result.retries == DEFAULT_RATE_LIMIT_MAX_RETRIES
     assert attempts == DEFAULT_RATE_LIMIT_MAX_RETRIES + 1
     assert len(sleeps) == DEFAULT_RATE_LIMIT_MAX_RETRIES
+    assert max(sleeps) <= provider.max_retry_delay
+
+
+def test_streaming_assembles_chunks_and_usage(monkeypatch):
+    captured = {}
+
+    def handler(request):
+        captured["body"] = json.loads(request.content)
+        return _ok_response(
+            "qwen3.8-flash-next",
+            parts=("def f():\n", "    return 1"),
+            usage={
+                "prompt_tokens": 12,
+                "completion_tokens": 34,
+                "completion_tokens_details": {"reasoning_tokens": 20},
+            },
+        )
+
+    provider = _make_provider(monkeypatch, handler)
+    result = provider.generate("hello")
+
+    assert captured["body"]["stream"] is True
+    assert captured["body"]["stream_options"] == {"include_usage": True}
+    assert result.error is None
+    assert result.content == "def f():\n    return 1"
+    assert result.finish_reason == "stop"
+    assert result.input_tokens == 12
+    assert result.output_tokens == 34
+    assert result.reasoning_tokens == 20
+
+
+def test_mid_stream_drop_retries_and_recovers(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("benchmark.models.time.sleep", sleeps.append)
+    monkeypatch.setattr("benchmark.models.random.uniform", lambda a, b: 1.0)
+
+    attempts = 0
+
+    def handler(_request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.RemoteProtocolError(
+                "peer closed connection without sending complete message body "
+                "(incomplete chunked read)"
+            )
+        return _ok_response("qwen3.8-flash-next", parts=("clean", " output"))
+
+    provider = _make_provider(monkeypatch, handler)
+    result = provider.generate("hello")
+
+    assert result.error is None
+    assert result.content == "clean output"
+    assert result.retries == 1
+    assert sleeps == [1.0]
     assert max(sleeps) <= provider.max_retry_delay
 
 

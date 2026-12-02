@@ -60,6 +60,8 @@ RETRYABLE_ERROR_PATTERNS = [
     "timed out",
     "connection error",
     "connection reset",
+    "incomplete chunked read",
+    "peer closed connection",
 ]
 
 
@@ -264,6 +266,8 @@ class OpenAIProvider(Provider):
                 "max_tokens": self.config.max_tokens,
                 "temperature": self.config.temperature,
                 "messages": messages,
+                "stream": True,
+                "stream_options": {"include_usage": True},
             }
             if self.config.reasoning_effort:
                 request["reasoning_effort"] = self.config.reasoning_effort
@@ -273,13 +277,36 @@ class OpenAIProvider(Provider):
                 request["timeout"] = self.config.timeout
 
             response = self.client.chat.completions.create(**request)
-            content = response.choices[0].message.content or ""
-            finish_reason = response.choices[0].finish_reason
-            if response.usage:
-                input_tokens = response.usage.prompt_tokens
-                output_tokens = response.usage.completion_tokens
-                details = getattr(response.usage, "completion_tokens_details", None)
-                reasoning_tokens = getattr(details, "reasoning_tokens", None)
+            if hasattr(response, "choices"):
+                content = response.choices[0].message.content or ""
+                finish_reason = response.choices[0].finish_reason
+                if response.usage:
+                    input_tokens = response.usage.prompt_tokens or 0
+                    output_tokens = response.usage.completion_tokens or 0
+                    details = getattr(response.usage, "completion_tokens_details", None)
+                    reasoning_tokens = getattr(details, "reasoning_tokens", None)
+            else:
+                content_parts: list[str] = []
+                try:
+                    for chunk in response:
+                        if chunk.choices:
+                            choice = chunk.choices[0]
+                            delta = getattr(choice, "delta", None)
+                            if delta and delta.content:
+                                content_parts.append(delta.content)
+                            if choice.finish_reason is not None:
+                                finish_reason = choice.finish_reason
+                        if chunk.usage:
+                            input_tokens = chunk.usage.prompt_tokens or 0
+                            output_tokens = chunk.usage.completion_tokens or 0
+                            details = getattr(chunk.usage, "completion_tokens_details", None)
+                            if details is not None:
+                                reasoning_tokens = getattr(details, "reasoning_tokens", None)
+                finally:
+                    close = getattr(response, "close", None)
+                    if callable(close):
+                        close()
+                content = "".join(content_parts)
         except Exception as e:
             error = str(e)
 

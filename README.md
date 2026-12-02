@@ -59,10 +59,10 @@ Select the standard edition with `--dataset hevl1` and the hard edition with `--
 
 ```bash
 uv run --extra human-eval qk-benchmark --model qwen3.8-flash-next \
-  --dataset hevl1 --task-ids qiskitHumanEval/0 --output results/humaneval-standard
+  --dataset hevl1 --task-ids qiskitHumanEval/0 --output humaneval-standard
 
 uv run --extra human-eval qk-benchmark --model qwen3.8-flash-next \
-  --dataset hevl2 --task-ids qiskitHumanEval/0 --output results/humaneval-hard
+  --dataset hevl2 --task-ids qiskitHumanEval/0 --output humaneval-hard
 ```
 
 Task IDs listed in the checkout's `scripts/skip_benchmark.txt` (one per line, `#` for comments) are left out of both editions.
@@ -171,13 +171,13 @@ Use `--exclude MODEL ...` to omit discovered IDs.
 ### Output directory
 
 Results and checkpoints go to `results/` by default.
-Use `--output DIR` (`-o DIR`) to choose another directory.
+Use `--output DIR` (`-o DIR`) to choose a subfolder of `results/`; absolute paths are used as given.
 Choose a separate output directory for each run or sweep.
 This keeps reports from mixing results from different experiments:
 
 ```bash
 uv run qk-benchmark --config models.spark.json --model qwen3.8-flash-next \
-  --task-ids BasicGates/1.1 --output results/spark-smoke
+  --task-ids BasicGates/1.1 --output spark-smoke
 ```
 
 ### Result files
@@ -203,14 +203,14 @@ Checkpoints and summary files from older ablation runs are excluded from compari
 
 ```bash
 # See completed files and their pass rates
-uv run qk-compare --list --results-dir results/spark-smoke
+uv run qk-compare --list --results-dir spark-smoke
 
 # Compare all completed results in that folder
-uv run qk-compare --results-dir results/spark-smoke
+uv run qk-compare --results-dir spark-smoke
 
 # Save a Markdown report
-uv run qk-compare --results-dir results/spark-smoke \
-  --output results/spark-smoke/report.md
+uv run qk-compare --results-dir spark-smoke \
+  --output report.md
 ```
 
 Comparison reports include overall pass rates, confidence intervals, latency, and per-category scores.
@@ -307,7 +307,7 @@ Include `none` to compare against the original prompt:
 ```bash
 uv run qk-benchmark --config models.spark.json --model qwen3.8-flash-next \
   --task-ids BasicGates/1.1 --instructions none AGENTS.md \
-  --output results/spark-smoke
+  --output spark-smoke
 ```
 
 The instruction file name and a short hash appear in the result file name.
@@ -329,7 +329,7 @@ Most-used options, with short forms:
 | `-r` / `--reasoning-effort LEVEL...` | Sweep reasoning effort values |
 | `-i` / `--instructions FILE...` | Inject Markdown; use `none` for baseline |
 | `-x` / `--concurrency N` | Max parallel requests per model |
-| `-o` / `--output DIR` | Choose the benchmark output directory |
+| `-o` / `--output DIR` | Benchmark output directory, relative to `results/` |
 | `-q` / `--quiet` | Hide per-task progress |
 | `-d` / `--dataset NAME` | Choose the dataset: `katas` (default), `hevl1` or `hevl2` |
 
@@ -353,9 +353,9 @@ Other switches:
 
 | Option | Purpose |
 |---|---|
-| `--results-dir DIR` | Result folder to inspect |
+| `--results-dir DIR` | Result folder to inspect, relative to `results/` |
 | `--list` | Show completed result files with pass rates |
-| `-o` / `--output FILE` | Save the comparison report |
+| `-o` / `--output FILE` | Save the comparison report, relative to `--results-dir` |
 | `--no-categories` | Omit the per-category table |
 
 ## Cloud providers

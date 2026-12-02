@@ -24,6 +24,7 @@ from .config import (
     PromptConfig,
     ProviderType,
     find_models,
+    resolve_results_path,
     load_models_from_json,
     resolve_models,
 )
@@ -713,7 +714,10 @@ def main():
             f"hevl1/hevl2 need {HUMAN_EVAL_ENV} and honor its scripts/skip_benchmark.txt"
         ),
     )
-    parser.add_argument("--output", "-o", default="results", help="Output directory")
+    parser.add_argument(
+        "--output", "-o", default=".", metavar="DIR",
+        help="Output directory, relative to the results folder (default: the results folder)",
+    )
     parser.add_argument("--categories", nargs="+", help="Filter by categories")
     parser.add_argument("--task-ids", nargs="+", help="Filter by task IDs")
     parser.add_argument("--quiet", "-q", action="store_true", help="Suppress task-by-task output")
@@ -910,7 +914,7 @@ def main():
     ]
     if not tasks:
         parser.error("No dataset tasks match the supplied filters")
-    output_dir = Path(args.output)
+    output_dir = resolve_results_path(args.output)
     if not args.dry_run:
         output_dir.mkdir(parents=True, exist_ok=True)
     if args.parallel is not None:

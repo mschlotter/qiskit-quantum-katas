@@ -100,13 +100,21 @@ class EvaluationConfig:
     timeout_seconds: float = 30.0
 
 
+RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"
+
+
+def resolve_results_path(value: str | Path) -> Path:
+    """Resolve a path relative to the results folder; absolute paths are kept as they are."""
+    return RESULTS_DIR / Path(value).expanduser()
+
+
 @dataclass
 class BenchmarkConfig:
     """Main benchmark configuration."""
 
     model: ModelConfig
     dataset_path: Path = field(default_factory=lambda: Path("dataset/qiskit_quantumkatas.jsonl"))
-    output_dir: Path = field(default_factory=lambda: Path("results"))
+    output_dir: Path = field(default_factory=lambda: RESULTS_DIR)
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
     prompt: PromptConfig = field(default_factory=PromptConfig)
     checkpoint_interval: int = 10

@@ -9,6 +9,8 @@ from pathlib import Path
 from statistics import NormalDist
 from typing import Optional
 
+from .config import resolve_results_path
+
 # =============================================================================
 # Statistical Analysis Functions
 # =============================================================================
@@ -566,12 +568,13 @@ def main():
     parser = argparse.ArgumentParser(description="Compare quantum katas benchmark results")
     parser.add_argument(
         "--results-dir",
-        default="results",
-        help="Directory containing result JSON files (default: results)",
+        default=".",
+        help="Directory containing result JSON files, relative to the results folder "
+        "(default: the results folder)",
     )
     parser.add_argument(
         "--output", "-o",
-        help="Output file for comparison report (default: print to stdout)",
+        help="Report file, relative to --results-dir (default: print to stdout)",
     )
     parser.add_argument(
         "--no-categories",
@@ -585,7 +588,7 @@ def main():
     )
 
     args = parser.parse_args()
-    results_dir = Path(args.results_dir)
+    results_dir = resolve_results_path(args.results_dir)
 
     if not results_dir.exists():
         print(f"Error: Results directory '{results_dir}' does not exist", file=sys.stderr)
@@ -621,7 +624,7 @@ def main():
     )
 
     if args.output:
-        output_path = Path(args.output)
+        output_path = results_dir / Path(args.output).expanduser()
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with open(output_path, "w") as f:
             f.write(comparison)

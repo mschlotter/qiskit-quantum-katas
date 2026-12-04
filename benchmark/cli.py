@@ -77,6 +77,7 @@ def _run_variant(
         model_name=name, progress_callback=progress if config.verbose else None,
         stop_on_generation_error=model.provider == ProviderType.LOCAL,
         concurrency=concurrency, limiter=limiter, resume=resume,
+        instructions=instruction,
     )
     output = save_result(results, config.output_dir, name, model, instruction)
     print(f"{display}: {results.passed_tasks}/{results.completed_tasks} passed -> {output}",

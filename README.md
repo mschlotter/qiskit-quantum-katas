@@ -117,13 +117,13 @@ The endpoint is selected in this order: CLI option, model `base_url`, `LOCAL_BAS
 
 ```bash
 # See completed files and their pass rates
-uv run qk-compare --list --results-dir spark-smoke
+uv run qk-compare --list --results-dir quantum-katas
 
 # Compare all completed results in that folder
-uv run qk-compare --results-dir spark-smoke
+uv run qk-compare --results-dir quantum-katas
 
 # Save a Markdown report
-uv run qk-compare --results-dir spark-smoke --output report.md
+uv run qk-compare --results-dir quantum-katas --output report.md
 ```
 
 Comparison reports include overall pass rates, confidence intervals, latency, and per-category scores.

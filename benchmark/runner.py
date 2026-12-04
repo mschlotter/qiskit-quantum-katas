@@ -251,6 +251,7 @@ class BenchmarkRunner:
         concurrency: int = 1,
         limiter: Optional[threading.Semaphore] = None,
         resume: bool = False,
+        instructions: Optional[Instructions] = None,
     ) -> BenchmarkResults:
         """Run the benchmark on all tasks.
 
@@ -263,6 +264,7 @@ class BenchmarkRunner:
             concurrency: Maximum tasks of this run in flight at once
             limiter: Optional semaphore shared with other runs of the same model
             resume: Resume from an existing checkpoint file if present
+            instructions: Optional injected instructions used to name the checkpoint file
         """
         verbose = verbose if verbose is not None else self.config.verbose
         model_name = model_name or self.model_config.model_id
@@ -292,10 +294,8 @@ class BenchmarkRunner:
             },
         )
 
-        checkpoint_id = _safe_filename(model_name)
-        if self.config.variant_label:
-            checkpoint_id += "__" + _safe_filename(self.config.variant_label)
-        checkpoint_path = self.config.output_dir / f"checkpoint_{checkpoint_id}.json"
+        checkpoint_stem = _result_stem(model_name, self.model_config, instructions)
+        checkpoint_path = self.config.output_dir / f"checkpoint_{checkpoint_stem}.json"
 
         order = {task.task_id: index for index, task in enumerate(self.tasks)}
         pending_tasks = list(self.tasks)
@@ -441,18 +441,25 @@ def _safe_filename(value: str) -> str:
     return f"{safe or 'model'}-{hashlib.sha256(value.encode()).hexdigest()[:10]}"
 
 
-def save_result(
-    results: BenchmarkResults, output_dir: Path, name: str, model: ModelConfig,
-    instructions: Optional[Instructions] = None,
-) -> Path:
+def _result_stem(
+    name: str, model: ModelConfig, instructions: Optional[Instructions] = None,
+) -> str:
+    """Build the filename stem shared by result and checkpoint files."""
     instruction_id = (
         f"{_safe_filename(instructions.name[:48])}-{instructions.sha256[:4]}"
         if instructions and instructions.sha256 else "none"
     )
-    stem = (
+    return (
         f"{_safe_filename(name)}__t-{model.temperature}_"
         f"r-{model.reasoning_effort or 'none'}_i-{instruction_id}"
     )
+
+
+def save_result(
+    results: BenchmarkResults, output_dir: Path, name: str, model: ModelConfig,
+    instructions: Optional[Instructions] = None,
+) -> Path:
+    stem = _result_stem(name, model, instructions)
     while True:
         now = datetime.now()
         output = output_dir / f"{stem}_{now:%Y%m%d_%H%M%S}.json"

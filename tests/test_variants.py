@@ -214,6 +214,10 @@ def test_spark_wire_requests_grading_and_model_boundaries(
                 f"{model}__t-{temperature}_r-medium_i-{expected_name}-{expected_digest[:4]}"
                 "_????????_??????.json"
             ))) == 1
+            assert (
+                output / f"checkpoint_{model}__t-{temperature}_r-medium_"
+                f"i-{expected_name}-{expected_digest[:4]}.json"
+            ).is_file()
     for result in results:
         assert result["total_tasks"] == result["passed_tasks"] == 1
         settings = result["run_settings"]
@@ -285,7 +289,9 @@ def test_cli_concurrency_overrides_registry_and_stops_on_error(monkeypatch, tmp_
 
     assert len(calls) == 1  # -x 1 wins over the registry; pending tasks are cancelled
     assert "generation failed" in capsys.readouterr().err
-    assert [p.name for p in (tmp_path / "out").glob("*.json")] == ["checkpoint_m.json"]
+    assert [p.name for p in (tmp_path / "out").glob("*.json")] == [
+        "checkpoint_m__t-0.0_r-none_i-none.json"
+    ]
 
 
 def test_result_names_preserve_existing_files_on_same_second(monkeypatch, tmp_path):
@@ -380,7 +386,7 @@ def test_rejected_effort_fails_variant_not_entire_batch(monkeypatch, tmp_path):
         cli.main()
     assert failure.value.code == 1
     assert efforts == ["high", "xhigh"]
-    assert len(list(tmp_path.glob("checkpoint_*reasoning-high.json"))) == 1
+    assert len(list(tmp_path.glob("checkpoint_qwen3.8-flash-next__t-0.6_r-high_i-none.json"))) == 1
     result, = tmp_path.glob("qwen3.8-flash-next__t-0.6_r-xhigh_i-none_????????_??????.json")
     assert json.loads(result.read_bytes())["completed_tasks"] == 1
 

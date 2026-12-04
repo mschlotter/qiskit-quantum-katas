@@ -35,10 +35,13 @@ def make_runner(tmp_path):
     return benchmark
 
 
+CHECKPOINT_NAME = "checkpoint_m__t-0.0_r-none_i-none.json"
+
+
 def test_final_checkpoint_resumes_without_requests(tmp_path):
     benchmark = make_runner(tmp_path)
     first = benchmark.run(model_name="m")
-    checkpoint = json.loads((tmp_path / "checkpoint_m.json").read_text())
+    checkpoint = json.loads((tmp_path / CHECKPOINT_NAME).read_text())
     assert checkpoint["completed_tasks"] == 3
     assert checkpoint["end_time"] == first.end_time
 
@@ -72,6 +75,12 @@ def test_resume_rejects_changed_actual_settings(tmp_path, setting):
             "max_tokens": 128, "extra_body": {"top_p": 0.9},
         }
         benchmark.model_config = replace(benchmark.model_config, **{setting: values[setting]})
+        if setting in ("temperature", "reasoning_effort"):
+            new_name = (
+                f"checkpoint_m__t-{benchmark.model_config.temperature}_"
+                f"r-{benchmark.model_config.reasoning_effort or 'none'}_i-none.json"
+            )
+            (tmp_path / CHECKPOINT_NAME).rename(tmp_path / new_name)
     with pytest.raises(ValueError, match="mismatch"):
         benchmark.run(model_name="m", resume=True)
 
@@ -79,7 +88,7 @@ def test_resume_rejects_changed_actual_settings(tmp_path, setting):
 def test_resume_rejects_missing_compatibility_fields_without_overwriting(tmp_path):
     benchmark = make_runner(tmp_path)
     benchmark.run(model_name="m")
-    path = tmp_path / "checkpoint_m.json"
+    path = tmp_path / CHECKPOINT_NAME
     data = json.loads(path.read_text())
     del data["run_settings"]["max_tokens"]
     path.write_text(json.dumps(data))
@@ -101,7 +110,7 @@ def test_resume_allows_operational_changes_and_cannot_override_signature(tmp_pat
 def test_resume_retries_generation_errors_but_keeps_evaluation_failures(tmp_path):
     benchmark = make_runner(tmp_path)
     benchmark.run(model_name="m")
-    path = tmp_path / "checkpoint_m.json"
+    path = tmp_path / CHECKPOINT_NAME
     data = json.loads(path.read_text())
     data["results"][0]["generation"]["error"] = "429"
     data["results"][1]["evaluation"].update(passed=False, error_message="Assertion failed")
@@ -152,7 +161,7 @@ def test_failure_drains_inflight_success_into_checkpoint(tmp_path, monkeypatch, 
     error = {"generation": RuntimeError, "exception": ValueError, "interrupt": KeyboardInterrupt}
     with pytest.raises(error[failure]):
         benchmark.run(model_name="m", concurrency=2, stop_on_generation_error=True)
-    data = json.loads((tmp_path / "checkpoint_m.json").read_text())
+    data = json.loads((tmp_path / CHECKPOINT_NAME).read_text())
     completed = [item["task_id"] for item in data["results"]]
     assert "T/1" in completed
     assert set(completed) <= {"T/1", "T/2"}
@@ -163,7 +172,7 @@ def test_failure_drains_inflight_success_into_checkpoint(tmp_path, monkeypatch, 
 def test_atomic_checkpoint_write_preserves_previous_file_on_error(tmp_path, monkeypatch):
     benchmark = make_runner(tmp_path)
     result = benchmark.run(model_name="m")
-    path = tmp_path / "checkpoint_m.json"
+    path = tmp_path / CHECKPOINT_NAME
     original = path.read_bytes()
 
     def fail_dump(data, stream, **kwargs):

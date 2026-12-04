@@ -4,13 +4,14 @@
 .env
 
 # Benchmark results (keep .gitkeep)
-results/*.json
 results/*.md
 results/*.csv
-results/*/*.json
 results/*/*.md
 results/*/*.csv
 !results/.gitkeep
+
+# Benchmark outputs
+bell.qpy
 
 # Checkpoints
 checkpoint_*.json

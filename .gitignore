@@ -4,9 +4,9 @@
 .env
 
 # Benchmark results (keep .gitkeep)
-results/*.md
+#results/*.md
 results/*.csv
-results/*/*.md
+#results/*/*.md
 results/*/*.csv
 !results/.gitkeep
 

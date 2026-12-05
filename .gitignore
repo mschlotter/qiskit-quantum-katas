@@ -8,6 +8,7 @@
 results/*.csv
 #results/*/*.md
 results/*/*.csv
+results/test/
 !results/.gitkeep
 
 # Benchmark outputs
